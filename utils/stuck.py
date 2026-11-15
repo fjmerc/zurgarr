@@ -65,7 +65,7 @@ _FAILURE_CAUSES = frozenset((
     'terminal_error', 'uncached_timeout', 'uncached_rejected',
     'incomplete_release', 'alts_exhausted', 'blocklisted_hash',
     'debrid_unavailable_marked', 'debrid_filtered', 'wanted_rd_uncached',
-    'wanted_filter_giveup',
+    'wanted_filter_giveup', 'wanted_wrong_content',
 ))
 
 # Cause slugs that mean "the title made real progress" — they reset a
@@ -567,7 +567,7 @@ def clear_retry_state(key, title=None, imdb_id=None):
     """Reset the give-up state that suppresses retries for a stuck record.
 
     Clears the scanner's Wanted-recovery memos for ``imdb_id``, resets the
-    ``fg:``/``tbalt:``/``wantedblock:`` attempt-ledger counters, and drops any dismissal —
+    ``fg:``/``tbalt:``/``wantedblock:``/``wantedwrong:`` attempt-ledger keys, and drops any dismissal —
     the next scan (and any operator-triggered arr search) gets a clean
     slate.  Returns a summary dict of what was cleared.
     """
@@ -589,6 +589,8 @@ def clear_retry_state(key, title=None, imdb_id=None):
     if imdb_id:
         prefixes.append(f"tbalt:{imdb_id}:")
         prefixes.append(f"wantedblock:{imdb_id}")
+        # a wrong-content verdict for the title (see library.mark_wanted_wrong)
+        prefixes.append(f"wantedwrong:{imdb_id}")
     if prefixes:
         for k in attempt_ledger.snapshot():
             for p in prefixes:

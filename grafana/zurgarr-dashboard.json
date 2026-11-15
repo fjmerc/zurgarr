@@ -631,6 +631,15 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "legendFormat": "disc rips rejected"
+        },
+        {
+          "expr": "rate(zurgarr_wanted_wrong_content_rejected_total[1h]) * 3600",
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "legendFormat": "wrong Wanted adds rejected"
         }
       ],
       "fieldConfig": {

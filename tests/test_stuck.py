@@ -636,6 +636,22 @@ class TestDismissAndClear:
         assert attempt_ledger.get('fg:other title') == 1
         assert attempt_ledger.get('stuckdismiss:title:old film') == 0
 
+    def test_clear_retry_state_clears_wrong_content_marks(self, stores, monkeypatch):
+        """Retry undoes a wrong-content verdict for the title (a false one
+        would otherwise hide its best release for a month)."""
+        import utils.library
+        monkeypatch.setattr(utils.library, 'get_scanner', lambda: None)
+        attempt_ledger.bump('wantedwrong:tt1234567:' + 'a' * 40)
+        attempt_ledger.bump('wantedwrong:tt1234567:3:pack:' + 'b' * 40)
+        attempt_ledger.bump('wantedwrong:tt7654321:' + 'a' * 40)    # must survive
+        stuck.clear_retry_state('title:x', imdb_id='tt1234567')
+        assert attempt_ledger.get('wantedwrong:tt1234567:' + 'a' * 40) == 0
+        assert attempt_ledger.get('wantedwrong:tt1234567:3:pack:' + 'b' * 40) == 0
+        assert attempt_ledger.get('wantedwrong:tt7654321:' + 'a' * 40) == 1
+
+    def test_wrong_content_rejection_is_a_failure(self):
+        assert 'wanted_wrong_content' in stuck._FAILURE_CAUSES
+
     def test_clear_retry_state_without_title_or_imdb(self, stores):
         attempt_ledger.bump('stuckdismiss:inflight:x')
         cleared = stuck.clear_retry_state('inflight:x')

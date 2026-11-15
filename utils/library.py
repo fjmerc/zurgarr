@@ -2828,6 +2828,9 @@ def _apply_radarr_wanted_movies(movies, pending=None, degraded=None):
             # still shows every monitored-but-missing movie.
             'is_available': bool(rm.get('isAvailable')),
             '_radarr_id': rm.get('id'),
+            # Radarr's other year for the film (its premiere year when the
+            # main one is the wide release) — releases are often named by it.
+            '_secondary_year': rm.get('secondaryYear'),
             '_radarr_tmdb_id': tmdb_id,
             '_profile_id': rm.get('qualityProfileId'),
             '_original_language': _original_language(rm),
@@ -2897,7 +2900,151 @@ _ANY_YEAR_RE = re.compile(r'(?<!\d)(?:19|20)\d{2}(?!\d)')
 _LEADING_ARTICLES = ('the', 'a', 'an')
 
 
-def _release_matches_title(release_title, media_title, media_year=None):
+# A sequel marker right after a movie's title: "Rocky II", "Saw 3",
+# "Dune Part Two", "Chapter 2" — the release is another entry of the series.
+_SEQUEL_NUMBER = {'2', '3', '4', '5', '6', '7', '8', '9',
+                  'ii', 'iii', 'iv', 'vi', 'vii', 'viii', 'ix'}
+_SEQUEL_WORD = {'part', 'chapter', 'vol', 'volume'}
+# After "part"/"chapter"/"vol": a number past one — "Dune Part One" and
+# "Kill Bill Vol 1" are the first film itself.  "v"/"x" are left out of the
+# numerals: as a bare token they are as often a word or a codec as a sequel.
+_SEQUEL_WORD_NUMBER = _SEQUEL_NUMBER | {'two', 'three', 'four', 'five', 'six', 'seven',
+                                        'eight', 'nine'}
+
+
+# Roman numerals compared as digits: "Gladiator 2" is "Gladiator II".  No
+# "v"/"x": as a lone word they are as often a title ("V") as a numeral.
+_NUMERAL_TOKENS = {'ii': '2', 'iii': '3', 'iv': '4', 'vi': '6', 'vii': '7',
+                   'viii': '8', 'ix': '9'}
+
+
+def _title_tokens(text):
+    """Matching tokens of a title or release name: ``_norm_for_matching``
+    words, a run of single letters joined ("V.H.S" → "vhs", as the title
+    "V/H/S" normalizes), a leading article dropped, Roman numerals as
+    digits."""
+    tokens, run = [], []
+    for t in _norm_for_matching(text or '').split() + ['']:
+        if len(t) == 1 and t.isalpha():
+            run.append(t)
+            continue
+        if run:
+            tokens.append(''.join(run))
+            run = []
+        if t:
+            tokens.append(t)
+    if tokens and tokens[0] in _LEADING_ARTICLES:
+        tokens = tokens[1:]
+    return [_NUMERAL_TOKENS.get(t, t) for t in tokens]
+
+
+def _is_sequel_tail(tail):
+    """*tail* — the release's tokens after the movie title — opens with a
+    sequel marker.  "5 1" / "2 0" / "4 0" right after the title is an audio
+    layout ("Amelie.5.1.DTS"), not a sequel."""
+    if not tail:
+        return False
+    first = tail[0]
+    if first in _SEQUEL_NUMBER:
+        return not (len(tail) > 1 and tail[1] in ('0', '1')
+                    and first in ('2', '3', '4', '5', '6', '7'))
+    return first in _SEQUEL_WORD and len(tail) > 1 and tail[1] in _SEQUEL_WORD_NUMBER
+
+
+# Multi-film packs as Wanted recovery sees them: the blackhole's collection
+# words plus other languages', a "Pack", "2in1", "Series 1-4".  Kept apart
+# from blackhole._MOVIE_COLLECTION_RE, whose TB-alt like-for-like check
+# compares a grab with its alternative and has no title to exempt words by.
+_WANTED_PACK_RE = re.compile(
+    r'(?<![a-z])(?:trilogy|duology|tetralogy|quadrilogy|pentalogy|hexalogy|anthology'
+    r'|collection|complete[\s._-]saga|box[\s._-]?set|\d+[\s._-]?(?:movies|films)'
+    r'|trilogi[ae]|trilog[ií]a|trilogie|cole[cç][aã]o|colecci[oó]n|collezione|pack)(?![a-z])'
+    r'|(?<![a-z\d])\d\s*in\s*1(?![a-z\d])'
+    r'|(?<![a-z])(?:series|parts?|films?|movies?)[\s._-]*[1-9]\s*-\s*[1-9](?!\d)'
+    r'|(?<!\d)(?:19|20)\d{2}\s*[-–]\s*(?:19|20)\d{2}(?!\d)',
+    re.IGNORECASE)
+# A single film's edition named "... Collection" — not a pack.
+_EDITION_COLLECTION_RE = re.compile(
+    r'(?<![a-z])(?:criterion|signature|diamond|platinum|anniversary|legacy|masters?|classic'
+    r'|steelbook|extended|remastered|ultimate|special|deluxe|limited|collectors?)'
+    r'[\s._-]+collection(?![a-z])'
+    # a release group named "Collection"/"PACK" ("x264-Collection")
+    r'|-(?:collection|pack)$', re.IGNORECASE)
+
+
+def _is_movie_pack(release_title, media_title=''):
+    """True when a release holds several films (a collection, or a
+    multi-part "Series 1-4" pack) rather than one.  A pack word that is part
+    of the film's own title ("The Pack", "Wolf Pack", "The Collection") is
+    not evidence, nor is an edition's "Criterion Collection"."""
+    from utils.blackhole import _is_multi_season_pack
+    name = re.sub(r'\.(torrent|magnet)$', '', release_title or '', flags=re.IGNORECASE)
+    if _is_multi_season_pack(name)[0]:
+        return True
+    name = _EDITION_COLLECTION_RE.sub(' ', name)
+    title = f" {_norm_for_matching(media_title or '')} "
+    for m in _WANTED_PACK_RE.finditer(name):
+        word = _norm_for_matching(m.group(0))
+        if word and f' {word} ' in title:
+            continue
+        return True
+    return False
+
+
+def _wanted_expect(media_type, season, episode, release_class=None, key=None):
+    """What a Wanted add is for, for ``blackhole.wrong_content``: one film,
+    or a season (a pack add) / an episode of a show — plus the Wanted
+    target's *key*, under which a wrong delivery is remembered
+    (``mark_wanted_wrong``)."""
+    if media_type == 'movie':
+        return {'kind': 'movie', 'key': key}
+    if season is None:
+        return None
+    if media_type == 'season' and release_class == 'pack':
+        return {'kind': 'tv', 'season': season, 'episode': None, 'key': key}
+    return {'kind': 'tv', 'season': season, 'episode': episode, 'key': key}
+
+
+def _wanted_wrong_ledger_key(target_key, info_hash):
+    return f'wantedwrong:{target_key}:{(info_hash or "").strip().lower()}'
+
+
+def mark_wanted_wrong(target_key, info_hash):
+    """Remember that *info_hash* delivered the wrong content for the Wanted
+    target *target_key*, so Wanted recovery never adds it for that target
+    again — and only for that target: the hash is no worse than any other
+    for the search page or another title (a trilogy pack is wrong for one
+    film, right for the trilogy).  Restart-proof (attempt ledger, pruned
+    after 30 idle days).  True when recorded."""
+    if not target_key or not info_hash:
+        return False
+    try:
+        from utils import attempt_ledger as _ledger
+        return _ledger.bump(_wanted_wrong_ledger_key(target_key, info_hash)) > 0
+    except Exception:
+        return False
+
+
+def is_wanted_wrong(target_key, info_hash):
+    """``mark_wanted_wrong`` recorded *info_hash* for *target_key*.  A hit
+    refreshes the mark, so one the recovery pass keeps meeting outlives the
+    ledger's 30-day idle prune (it would otherwise expire and the same wrong
+    release be re-added every month)."""
+    if not target_key or not info_hash:
+        return False
+    try:
+        from utils import attempt_ledger as _ledger
+        k = _wanted_wrong_ledger_key(target_key, info_hash)
+        if _ledger.get(k) > 0:
+            _ledger.bump(k)
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def _release_matches_title(release_title, media_title, media_year=None, alt_years=(),
+                           movie=False):
     """True when a torrent release name plausibly belongs to *media_title*.
 
     Torrentio stream lists are keyed by IMDb id but polluted with
@@ -2911,43 +3058,57 @@ def _release_matches_title(release_title, media_title, media_year=None):
     is known (or embedded as "(YYYY)" in the media title), a release
     whose years ALL sit >1 away is rejected — this catches sequels
     riding the prefix rule ("Dune Part Two 2024" claiming "Dune" 2021)
-    and same-name remakes.
+    and same-name remakes.  *alt_years* are the film's other known years
+    (Radarr's ``secondaryYear``: "Paranormal Activity" is 2009 in Radarr
+    but premiered — and is named in most releases — as 2007); a release
+    near any of them passes.  With *movie*, a sequel marker right after
+    the title ("Paranormal Activity 2", "Rocky II", "Dune Part Two")
+    rejects the release whatever its year — a sequel a year later passes
+    the year check.  Movie-only: anime and TV names carry bare numbers.
     """
     from utils.blackhole import parse_release_name
     raw_release = str(release_title or '')
     parsed, _season, _is_tv = parse_release_name(raw_release)
     media_raw = str(media_title or '')
     media = _BARE_YEAR_RE.sub('', media_raw)
-    rel_norm = _norm_for_matching(parsed)
-    media_norm = _norm_for_matching(media)
-    if not rel_norm or not media_norm:
+    rel_tokens = _title_tokens(parsed)
+    media_tokens = _title_tokens(media)
+    if not media_tokens:
         return False
-    rel_tokens = rel_norm.split()
-    media_tokens = media_norm.split()
-    if rel_tokens and rel_tokens[0] in _LEADING_ARTICLES:
-        rel_tokens = rel_tokens[1:]
-    if media_tokens and media_tokens[0] in _LEADING_ARTICLES:
-        media_tokens = media_tokens[1:]
-    if not rel_tokens or not media_tokens:
-        return False
-    if rel_tokens[:len(media_tokens)] != media_tokens:
-        return False
+    if not rel_tokens or rel_tokens[:len(media_tokens)] != media_tokens:
+        # The parser cuts a name at its first four-digit number, which can
+        # be part of the title ("Blade.Runner.2049.2017", "1923.S01E01") —
+        # try the whole name.
+        rel_tokens = _title_tokens(re.sub(r'[._]+', ' ', raw_release))
+        if rel_tokens[:len(media_tokens)] != media_tokens:
+            return False
     if media_year is None:
         m = _BARE_YEAR_RE.search(media_raw)
         if m:
             media_year = int(re.search(r'\d{4}', m.group(0)).group(0))
-    if media_year:
+    # The film's known years; a release's years that are part of the title
+    # itself (e.g. "1917") don't count as release-year evidence.
+    known = []
+    for y in (media_year, *(alt_years or ())):
         try:
-            year = int(media_year)
+            if y:
+                known.append(int(y))
         except (TypeError, ValueError):
-            return True
-        # Years that are part of the title itself (e.g. "1917") don't
-        # count as release-year evidence; ±1 tolerance for release-date
-        # vs production-year tagging.
-        years = [int(y) for y in _ANY_YEAR_RE.findall(raw_release)
-                 if y not in media_tokens]
-        if years and all(abs(y - year) > 1 for y in years):
+            pass
+    years = [int(y) for y in _ANY_YEAR_RE.findall(raw_release) if y not in media_tokens]
+    if movie and _is_sequel_tail(rel_tokens[len(media_tokens):]):
+        # A number right before the film's own (main) year IS the film
+        # ("Scream.5.2022" for Radarr's "Scream" 2022); otherwise it's
+        # another entry ("Death.Note.2.The.Last.Name.2006").  Read on the
+        # whole name: the parser cuts it at the year.
+        whole = _title_tokens(re.sub(r'[._]+', ' ', raw_release))
+        tail = whole[len(media_tokens):] if whole[:len(media_tokens)] == media_tokens else []
+        own = str(known[0]) if known and media_year else None
+        if not (own and len(tail) > 1 and tail[1] == own):
             return False
+    # ±1 tolerance for release-date vs production-year tagging.
+    if known and years and all(abs(y - k) > 1 for y in years for k in known):
+        return False
     return True
 
 
@@ -6343,6 +6504,19 @@ class LibraryScanner:
         return kept
 
     @staticmethod
+    def _drop_movie_packs(results, media_title, source=''):
+        """*results* without multi-film packs: a movie target is one film,
+        and a trilogy / "Pack" / "Series 1-4" release is never linked to it
+        (the Portuguese "Paranormal Activity" trilogy sat unlinked for days)."""
+        kept = [r for r in results or []
+                if not _is_movie_pack(r.get('title') or '', media_title)]
+        if len(kept) < len(results or []):
+            logger.info(
+                f"[library] Wanted recovery dropped {len(results) - len(kept)}"
+                f"/{len(results)} {source}multi-film pack(s) for '{media_title}'")
+        return kept
+
+    @staticmethod
     def _drop_outside_profile(results, allowed, media_title, source=''):
         """*results* without releases above the arr profile's highest
         resolution — the arr would never grab one, and won't adopt it
@@ -6766,6 +6940,12 @@ class LibraryScanner:
                 except Exception:
                     logger.warning("[library] Wanted recovery blocklist "
                                    "filter failed — using unfiltered results")
+            # ...and so are releases that already delivered the wrong content
+            # for this target — before the Prowlarr-fallback decision, which
+            # reads an empty list as "Torrentio had nothing".
+            if results:
+                results = [r for r in results
+                           if not is_wanted_wrong(key, r.get('info_hash'))]
             # Torrentio stream lists are imdb-keyed but polluted with
             # mislabeled uploads; without this check a 2160p "Fight Club"
             # junk entry outranks the real 1080p release and gets added
@@ -6777,10 +6957,14 @@ class LibraryScanner:
                         f"{key} — skipping title-match filter")
                 else:
                     try:
+                        alt_years = ((item.get('_secondary_year'),)
+                                     if media_type == 'movie' else ())
                         kept = [r for r in results
                                 if _release_matches_title(
                                     r.get('title') or '', media_title,
-                                    media_year=item.get('year'))]
+                                    media_year=item.get('year'),
+                                    alt_years=alt_years,
+                                    movie=media_type == 'movie')]
                         dropped = len(results) - len(kept)
                         if dropped:
                             logger.info(
@@ -6792,6 +6976,10 @@ class LibraryScanner:
                         logger.warning(
                             "[library] Wanted recovery title-match filter "
                             "failed — using unfiltered results")
+            # A movie target is one film: a trilogy / "Pack" / "2in1" /
+            # "Series 1-4" release is never linked to it.
+            if media_type == 'movie' and results:
+                results = self._drop_movie_packs(results, media_title)
             # Season targets: keep only releases that actually cover the
             # target — a pack marking this season (or a range spanning it)
             # or an exact-episode release for the first missing episode.
@@ -6849,9 +7037,14 @@ class LibraryScanner:
                     fallback = self._prowlarr_fallback_candidates(
                         media_title, item.get('year'), media_type,
                         season, episode,
+                        alt_years=((item.get('_secondary_year'),)
+                                   if media_type == 'movie' else ()),
                         exclude_hashes={r['info_hash'] for r in results},
                         season_cls=season_cls,
                         is_blocked=_is_blocked)
+                    if media_type == 'movie':
+                        fallback = self._drop_movie_packs(fallback, media_title,
+                                                          source='Prowlarr ')
                     results.extend(self._drop_wrong_language(
                         self._drop_outside_profile(
                             self._drop_prerelease(fallback, media_title, source='Prowlarr '),
@@ -6861,6 +7054,13 @@ class LibraryScanner:
                     logger.warning(
                         "[library] Prowlarr fallback failed — continuing "
                         "with Torrentio results", exc_info=True)
+
+            # A release that already delivered the wrong content for this
+            # target (a trilogy for one film) is never added for it again —
+            # Prowlarr's candidates too.
+            if results:
+                results = [r for r in results
+                           if not is_wanted_wrong(key, r.get('info_hash'))]
 
             if not results:
                 self._memo_wanted(self._wanted_no_results, key)
@@ -6926,6 +7126,9 @@ class LibraryScanner:
                             api_key=tb_key,
                             cause='wanted_tb_recovered',
                             source='library',
+                            expect=_wanted_expect(media_type, season, episode,
+                                                  season_cls.get(cached['info_hash']),
+                                                  key=key),
                         )
                     except Exception as e:
                         logger.error(
@@ -7031,7 +7234,11 @@ class LibraryScanner:
                 else:
                     rd_outcome = self._wanted_rd_probe_add(
                         rd_client, rd_key, results[0],
-                        media_title, ep_str, key)
+                        media_title, ep_str, key,
+                        expect=_wanted_expect(
+                            media_type, season, episode,
+                            season_cls.get(results[0].get('info_hash') or ''),
+                            key=key))
                     if rd_outcome != 'skipped':
                         # Only real add attempts count against the budget —
                         # local skips (dedup hit, listing unavailable) cost
@@ -7087,7 +7294,7 @@ class LibraryScanner:
     def _prowlarr_fallback_candidates(self, media_title, media_year,
                                       media_type, season, episode,
                                       exclude_hashes=None, season_cls=None,
-                                      is_blocked=None):
+                                      is_blocked=None, alt_years=()):
         """Fetch and gate Prowlarr candidates for one wanted-recovery target.
 
         Prowlarr's aggregated search is text-keyed (not imdb-keyed), so
@@ -7137,7 +7344,9 @@ class LibraryScanner:
             release = r.get('title') or ''
             try:
                 if not _release_matches_title(release, media_title,
-                                              media_year=media_year):
+                                              media_year=media_year,
+                                              alt_years=alt_years,
+                                              movie=media_type == 'movie'):
                     continue
             except Exception:
                 continue
@@ -7231,7 +7440,7 @@ class LibraryScanner:
                 logger.warning(f"[library] Seerr give-up decline failed: {type(e).__name__}")
 
     def _wanted_rd_probe_add(self, rd_client, rd_key, release,
-                             media_title, ep_str, key):
+                             media_title, ep_str, key, expect=None):
         """RD leg of the Wanted recovery pass — the add IS the cache probe.
 
         Adds ``release`` to RD and polls briefly for ``downloaded``
@@ -7253,9 +7462,11 @@ class LibraryScanner:
           TB leg's result to bump the ``wantedblock:<imdb>`` give-up strike.
           Counts against the per-scan budget; falls through to the TB leg.
         * ``'attempted'`` — an RD add fired but didn't stick for a
-          retry-worthy reason (genuine cache miss, add error).  Memoized in
-          ``_wanted_rd_miss`` when it's a miss.  Counts against the budget;
-          falls through to the TB leg.
+          retry-worthy reason (genuine cache miss, add error, or — with
+          *expect* — a delivery that isn't what it was for, which is
+          blocklisted and removed when it is provably this probe's).
+          Memoized in ``_wanted_rd_miss`` when it's a miss.  Counts against
+          the budget; falls through to the TB leg.
         * ``'skipped'`` — no RD API add happened (no hash, dedup hit,
           account listing unavailable).  Free — doesn't burn budget.
 
@@ -7421,6 +7632,24 @@ class LibraryScanner:
         # 'unknown' (network blip, 5xx) → keep the torrent; the health
         # sweep re-probes it on its own cycle.
 
+        # What arrived must be what it was added for: a three-film pack for
+        # one film is never linked, and would sit in the account for good.
+        if expect:
+            from utils.blackhole import files_with_sizes, wrong_content
+            try:
+                rd_info = rd_client.torrent_info(tid) or {}
+            except Exception:
+                rd_info = {}
+            try:
+                why = wrong_content(files_with_sizes(rd_info, 'realdebrid'), expect)
+            except Exception:
+                why = None
+            if why:
+                self._reject_wanted_wrong_content(
+                    rd_client, tid, info_hash, title, media_title, ep_str, why,
+                    _preexisting, key)
+                return 'attempted'
+
         try:
             _search.remember_added_hash('realdebrid', info_hash)
         except Exception:
@@ -7443,6 +7672,55 @@ class LibraryScanner:
         logger.info(f"[library] Wanted→RD recovery: {media_title!r} "
                     f"instantly ready on RealDebrid ({info_hash[:8]}…)")
         return 'recovered'
+
+    @staticmethod
+    def _reject_wanted_wrong_content(rd_client, tid, info_hash, title, media_title,
+                                     ep_str, why, preexisting, target_key):
+        """The RD leg's twin of ``BlackholeWatcher._reject_no_media(why=...)``:
+        remember the hash as wrong for this Wanted target (never the global
+        blocklist — it is only wrong for *target_key*), delete the torrent
+        only when it is provably this probe's (*preexisting* says no), and
+        record it.  Never raises."""
+        reason = f'not what was wanted: {why}'
+        marked = mark_wanted_wrong(target_key, info_hash)
+        try:
+            ours = not preexisting(rd_client, tid)
+        except Exception:
+            ours = False
+        deleted = False
+        if ours:
+            try:
+                deleted = bool(rd_client.delete_torrent(tid))
+            except Exception:
+                deleted = False
+        fate = ('removed from Real-Debrid' if deleted
+                else "couldn't be removed from Real-Debrid — delete it there by hand" if ours
+                else 'kept on Real-Debrid (it may have been in the account before this add)')
+        done = (f"won't be added for {media_title} again and " if marked else '') + fate
+        logger.warning(f"[library] Wanted→RD: {title!r} for {media_title!r} is not what it "
+                       f"was added for ({why}) — {done}")
+        try:
+            from utils.metrics import metrics
+            metrics.inc('wanted_wrong_content_rejected')
+        except Exception:
+            pass
+        try:
+            from utils.notifications import notify
+            notify('download_error', 'Wanted recovery: Wrong Content',
+                   f'{title} is not what it was added for ({why}). '
+                   f'{done[0].upper() + done[1:]}.', level='warning')
+        except Exception:
+            pass
+        try:
+            from utils import history as _hist
+            _hist.log_event(
+                'failed', title, episode=ep_str, source='library',
+                detail=f'Rejected: {reason}', media_title=media_title,
+                meta={'cause': _hist.CAUSE_WANTED_WRONG_CONTENT, 'reason': why,
+                      'provider': 'realdebrid', 'torrent_id': tid,
+                      'info_hash': info_hash})
+        except Exception:
+            pass
 
     @staticmethod
     def _persist_rd_filter_block(info_hash):

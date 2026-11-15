@@ -517,3 +517,12 @@ def test_plex_superseded_removed_counts_versions():
                                          'left behind by an upgrade')
     from utils.activity_format import FORMATTER_JS
     assert 'plex_superseded_removed:' in FORMATTER_JS
+
+
+def test_wanted_wrong_content_names_the_reason():
+    ev = _ev('wanted_wrong_content', reason='3 films in one download, not the single film wanted')
+    assert format_event(ev)['short'] == ('Rejected — not what was wanted: 3 films in one '
+                                         'download, not the single film wanted')
+    assert format_event(_ev('wanted_wrong_content'))['short'] == 'Rejected — not what was wanted'
+    from utils.activity_format import FORMATTER_JS
+    assert 'wanted_wrong_content:' in FORMATTER_JS

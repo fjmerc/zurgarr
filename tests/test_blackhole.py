@@ -6334,6 +6334,44 @@ class TestScannerHandoff:
         assert self.notes and self.notes[0][0] == 'TorBox add: No Media Files'
         assert 'removed from TorBox' in self.notes[0][1]
 
+    def _trilogy_add(self, tmp_dir, monkeypatch):
+        """An own add that delivered three films (the Portuguese "Paranormal
+        Activity" trilogy Wanted recovery added for the single 2009 film)."""
+        watcher = self._no_video_add(tmp_dir, monkeypatch)
+        info = watcher._check_torbox_status('1')[1]
+        info['data']['files'] = [
+            {'name': f'Atividade Paranormal Dual - Trilogia/Atividade Paranormal {n} - Dual.avi',
+             'size': int(sz)} for n, sz in ((1, 790e6), (2, 890e6), (3, 900e6))]
+        monkeypatch.setattr(watcher, '_check_torbox_status', lambda tid, api_key=None: ('completed', info))
+        monkeypatch.setattr(watcher, '_extract_filenames_from_info',
+                            lambda *a, **k: [f['name'] for f in info['data']['files']])
+        return watcher
+
+    def test_own_wanted_add_of_the_wrong_content_is_rejected_and_removed(self, tmp_dir, monkeypatch,
+                                                                         lane):
+        watcher = self._trilogy_add(tmp_dir, monkeypatch)
+        import utils.library as lib
+        import utils.search as search
+        marked = []
+        monkeypatch.setattr(lib, 'mark_wanted_wrong', lambda key, h: marked.append((key, h)) or True)
+        assert watcher._watch_added_torrent(
+            '142850320', 'Paranormal Activity Dublado', preexisting=False, added_at=time.time(),
+            expect={'kind': 'movie', 'key': 'tt1179904'}) is False
+        # Wrong for this film only: remembered for it, never blocklisted.
+        assert marked == [('tt1179904', 'E87B' * 10)]
+        assert self.blocked == [] and search._rejected_hashes == {}
+        self.client.delete_torrent.assert_called_once_with('142850320')
+        assert ('failed', 'wanted_wrong_content') in self.events
+        assert lane == [] and self.finds == 0 and self.scans == []
+        assert 'removed from TorBox' in self.notes[0][1] and '3 films' in self.notes[0][1]
+        assert "won't be added for this title again" in self.notes[0][1].lower()
+
+    def test_own_add_without_an_expectation_is_not_judged(self, tmp_dir, monkeypatch, lane):
+        """The search page's Add is the user's own pick — a pack they chose stays."""
+        watcher = self._trilogy_add(tmp_dir, monkeypatch)
+        watcher._watch_added_torrent('142850320', 'X', preexisting=False, added_at=time.time())
+        assert self.blocked == [] and self.client.delete_torrent.call_count == 0
+
     def test_own_add_with_no_video_already_in_the_account_is_kept(self, tmp_dir, monkeypatch, lane):
         """An add that may have returned a torrent already in the account is
         blocklisted but never deleted."""
@@ -6409,11 +6447,12 @@ class TestScannerHandoff:
         seen = []
         done = threading.Event()
         monkeypatch.setattr(watcher, '_watch_added_torrent',
-                            lambda tid, title='', preexisting=True, added_at=None:
-                            seen.append((preexisting, added_at)) or done.set() or True)
+                            lambda tid, title='', preexisting=True, added_at=None, expect=None:
+                            seen.append((preexisting, added_at, expect)) or done.set() or True)
         monkeypatch.setattr(bh, '_watcher', watcher)
-        assert bh.watch_torbox_add('11', 'X', preexisting=False, added_at=123.0) is True
-        assert done.wait(2) and seen == [(False, 123.0)]
+        assert bh.watch_torbox_add('11', 'X', preexisting=False, added_at=123.0,
+                                   expect={'kind': 'movie'}) is True
+        assert done.wait(2) and seen == [(False, 123.0, {'kind': 'movie'})]
 
     def test_watch_torbox_add_starts_one_watch_per_torrent(self, tmp_dir, monkeypatch):
         import utils.blackhole as bh
@@ -8601,3 +8640,144 @@ class TestHoldsVideo:
         import utils.blackhole as bh
         os.makedirs(os.path.join(tmp_dir, 'R', 'Movie.mkv'))
         assert bh._holds_video(os.path.join(tmp_dir, 'R')) is False
+
+
+class TestCollectionScopeUnchanged:
+    """The TB-alt like-for-like scope keeps its original pack words: a
+    "Wolf Pack" grab is a film, not a collection."""
+
+    def test_film_named_pack_scopes_as_movie(self):
+        from utils.blackhole import _release_scope
+        assert _release_scope('Wolf.Pack.2003.1080p.x264', is_tv=False)[0] == 'movie'
+
+
+class TestWrongContent:
+    """What a Wanted add delivered, against what it was for."""
+
+    GB = 1024 ** 3
+
+    def _wc(self, files, expect):
+        from utils.blackhole import wrong_content
+        return wrong_content(files, expect)
+
+    def test_trilogy_for_one_film_is_wrong(self):
+        files = [('Atividade Paranormal Dual - Trilogia/Atividade Paranormal 1 - Dual.avi', 790e6),
+                 ('Atividade Paranormal Dual - Trilogia/Atividade Paranormal 2 - Dual.avi', 890e6),
+                 ('Atividade Paranormal Dual - Trilogia/Atividade Paranormal 3 - Dual.avi', 900e6)]
+        reason = self._wc(files, {'kind': 'movie'})
+        assert reason and '3 films' in reason
+
+    def test_one_film_with_extras_is_right(self):
+        files = [('Film/Film.2020.1080p.mkv', 8 * self.GB),
+                 ('Film/Featurettes/Making Of.mkv', 900e6),
+                 ('Film/Film.2020.1080p-sample.mkv', 60e6),
+                 ('Film/Film.2020-trailer.mp4', 400e6)]
+        assert self._wc(files, {'kind': 'movie'}) is None
+
+    def test_small_film_with_big_extra_in_an_extras_folder_is_right(self):
+        files = [('Film (1960)/Film (1960).avi', 700e6),
+                 ('Film (1960)/Featurettes/Making Of.avi', 500e6),
+                 ('Film (1960)/Extras/Interview.avi', 450e6)]
+        assert self._wc(files, {'kind': 'movie'}) is None
+
+    @pytest.mark.parametrize('pair', [
+        ('Film (2010)/Film.2010.1080p.BluRay.x264.mkv', 'Film (2010)/Film.2010.2160p.UHD.BluRay.x265.mkv'),
+        ('Film/Film.Theatrical.Cut.2010.1080p.mkv', 'Film/Film.Extended.Cut.2010.1080p.mkv'),
+        ('Film/Film.2010.ENG.1080p.mkv', 'Film/Film.2010.ITA.1080p.mkv'),
+        ('Film/Film 2010 Dual.avi', 'Film/Film 2010 Dublado.avi'),
+        ('Film/Film.2010.3D.HSBS.1080p.mkv', 'Film/Film.2010.1080p.mkv'),
+    ])
+    def test_two_versions_of_one_film_are_right(self, pair):
+        files = [(pair[0], 8 * self.GB), (pair[1], 9 * self.GB)]
+        assert self._wc(files, {'kind': 'movie'}) is None
+
+    @pytest.mark.parametrize('pair', [
+        ('Logan.2017.1080p.mkv', 'Logan.Noir.2017.1080p.mkv'),
+        ('Mad.Max.Fury.Road.2015.mkv', 'Mad.Max.Fury.Road.Black.and.Chrome.Edition.2015.mkv'),
+        ('Apocalypse.Now.1979.mkv', 'Apocalypse.Now.Redux.1979.mkv'),
+        ('Blade Runner (1982) Final Cut.mkv', 'Blade Runner (1982) Workprint.mkv'),
+        ('Kill.Bill.The.Whole.Bloody.Affair.mkv', 'Kill.Bill.Vol.1.2003.mkv'),
+        ('Atividade.Paranormal.2009.mkv', 'Paranormal.Activity.2009.mkv'),
+        ('Amélie.2001.mkv', 'Amelie.2001.mkv'),
+        ('Movie - FRA.mkv', 'Movie - ENG.mkv'),
+        ('Movie 10bit.mkv', 'Movie.mkv'),
+        ('Avatar 3D Half-OU.mkv', 'Avatar.mkv'),
+        ('Grindhouse/Planet Terror.mkv', 'Grindhouse/Death Proof.mkv'),
+        ('Film/Film-a.avi', 'Film/Film-b.avi'),
+        ('Film/Film 1of2.avi', 'Film/Film 2of2.avi'),
+        ('Film/Bonus Disc/Documentary.mkv', 'Film/Film.mkv'),
+    ])
+    def test_versions_and_companions_are_never_judged(self, pair):
+        files = [(pair[0], 9 * self.GB), (pair[1], 10 * self.GB)]
+        assert self._wc(files, {'kind': 'movie'}) is None
+
+    @pytest.mark.parametrize('names', [
+        ('Paranormal.Activity.2009.mkv', 'Paranormal.Activity.2.2010.mkv'),
+        ('Saw.2004.mkv', 'Saw.II.2005.mkv', 'Saw.III.2006.mkv'),
+        ('Atividade Paranormal 1 - Dual.avi', 'Atividade Paranormal 2 - Dual.avi',
+         'Atividade Paranormal 3 - Dual.avi'),
+    ])
+    def test_numbered_films_of_one_series_are_a_pack(self, names):
+        files = [(n, 9 * self.GB) for n in names]
+        assert self._wc(files, {'kind': 'movie'})
+
+    @pytest.mark.parametrize('name', ['Show.S01E01+E02.mkv', 'Show.S01E01.E02.mkv',
+                                      'Show.S01E01_E02.mkv', 'Show S01E01 & E02.mkv'])
+    def test_double_episode_files_hold_both(self, name):
+        assert self._wc([(name, self.GB)], {'kind': 'tv', 'season': 1, 'episode': 2}) is None
+
+    @pytest.mark.parametrize('pair', [
+        ('Gone.with.the.Wind.1.avi', 'Gone.with.the.Wind.2.avi'),
+        ('Film-1.avi', 'Film-2.avi'), ('Film.Parte.1.avi', 'Film.Parte.2.avi'),
+        ('Film.Teil.1.avi', 'Film.Teil.2.avi'), ('Film.Ep.1.avi', 'Film.Ep.2.avi'),
+        ('Film.mkv', 'Film (2).mkv'), ('Film.mkv', 'Film.Version.2.mkv'),
+        ('Film.mkv', 'Film.Cut.2.mkv'), ('Film.2.Audio.mkv', 'Film.mkv'),
+        ('Film.Part.I.mkv', 'Film.Part.II.mkv'), ('Film.Part.One.mkv', 'Film.Part.Two.mkv'),
+    ])
+    def test_one_film_in_two_halves_or_copies_is_right(self, pair):
+        files = [(pair[0], 2 * self.GB), (pair[1], 2 * self.GB)]
+        assert self._wc(files, {'kind': 'movie'}) is None
+
+    @pytest.mark.parametrize('files,target', [
+        ([('Show.S01-S03/Season 1/Show.S01E01.mkv', 1), ('Show.S01-S03/Season 3/Show - 3x05.mkv', 1)],
+         {'kind': 'tv', 'season': 3, 'episode': None}),
+        ([('Show.S01-S03/Season 1/Show.S01E01.mkv', 1), ('Show.S01-S03/Season 3/Show - 3x05.mkv', 1)],
+         {'kind': 'tv', 'season': 3, 'episode': 5}),
+        ([('Show S3/01 - Pilot.mkv', 1), ('Show S3/Show.S00E01.Special.mkv', 1)],
+         {'kind': 'tv', 'season': 3, 'episode': None}),
+    ])
+    def test_tv_files_not_all_labelled_are_not_judged(self, files, target):
+        assert self._wc(files, target) is None
+
+    def test_cd1_cd2_halves_are_one_film(self):
+        files = [('Film/Film.CD1.avi', 700e6), ('Film/Film.CD2.avi', 690e6)]
+        assert self._wc(files, {'kind': 'movie'}) is None
+
+    def test_unknown_sizes_are_not_judged(self):
+        files = [('A/Film 1.mkv', None), ('A/Film 2.mkv', None)]
+        assert self._wc(files, {'kind': 'movie'}) is None
+
+    def test_episode_present_is_right(self):
+        files = [('Show.S02/Show.S02E04.1080p.mkv', 2 * self.GB),
+                 ('Show.S02/Show.S02E05.1080p.mkv', 2 * self.GB)]
+        assert self._wc(files, {'kind': 'tv', 'season': 2, 'episode': 5}) is None
+
+    def test_other_episodes_only_is_wrong(self):
+        files = [('Show.S02E04.1080p.mkv', 2 * self.GB)]
+        reason = self._wc(files, {'kind': 'tv', 'season': 2, 'episode': 5})
+        assert reason and 'S02E05' in reason
+
+    def test_other_season_only_is_wrong(self):
+        files = [('Show S01/Show.S01E01.mkv', self.GB), ('Show S01/Show.S01E02.mkv', self.GB)]
+        assert self._wc(files, {'kind': 'tv', 'season': 3, 'episode': None})
+
+    def test_season_present_is_right(self):
+        files = [('Show S03/Show.S03E01.mkv', self.GB)]
+        assert self._wc(files, {'kind': 'tv', 'season': 3, 'episode': None}) is None
+
+    def test_files_without_episode_markers_are_not_judged(self):
+        files = [('Show Season 3/01 - Pilot.mkv', self.GB), ('Show Season 3/02.mkv', self.GB)]
+        assert self._wc(files, {'kind': 'tv', 'season': 2, 'episode': 4}) is None
+
+    def test_no_expectation_judges_nothing(self):
+        assert self._wc([('a.mkv', 1), ('b.mkv', 1)], None) is None

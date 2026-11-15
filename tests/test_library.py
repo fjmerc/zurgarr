@@ -4890,6 +4890,7 @@ class TestApplyRadarrWantedMovies:
         assert ghost['missing'] is True
         assert ghost['size_bytes'] == 0
         assert ghost['_radarr_id'] == 1
+        assert ghost['_secondary_year'] is None
         assert ghost['_radarr_tmdb_id'] == 100
         assert ghost['_profile_id'] == 4
         # Regression for the TMDB cache-poisoning bug — the detail-view
@@ -8942,6 +8943,78 @@ class TestRecoverWantedViaTorbox:
         assert add['cause'] == 'wanted_tb_recovered'
         assert add['media_title'] == 'The Substance'
 
+    def test_movie_add_says_it_wants_one_film(self, wire):
+        self._scanner()._recover_wanted_via_debrid([], [self._ghost()], {})
+        assert wire['adds'][0]['expect']['kind'] == 'movie'
+
+    def test_releases_named_with_the_films_second_year_are_used(self, wire):
+        """Radarr: Paranormal Activity 2009, secondary year 2007 — what
+        almost every release is named."""
+        wire['torrentio'] = [
+            {'info_hash': 'a' * 40, 'title': 'Paranormal.Activity.2007.1080p.BluRay.x264',
+             'seeds': 10, 'quality': {'label': '1080p', 'score': 100}}]
+        ghost = self._ghost(title='Paranormal Activity', year=2009, _secondary_year=2007)
+        self._scanner()._recover_wanted_via_debrid([], [ghost], {})
+        assert [a['info_hash'] for a in wire['adds']] == ['a' * 40]
+
+    def test_movie_packs_and_sequels_are_skipped(self, wire):
+        wire['torrentio'] = [
+            {'info_hash': 'c' * 40, 'title': 'Paranormal.Activity.Series.1-4.Complete.Bluray.1080p',
+             'seeds': 40, 'quality': {'label': '1080p', 'score': 120}},
+            {'info_hash': 'd' * 40, 'title': 'Paranormal Activity 2009 2in1 BluRay 1080p x264',
+             'seeds': 30, 'quality': {'label': '1080p', 'score': 120}},
+            {'info_hash': 'e' * 40, 'title': 'Paranormal Activity 2 2010 1080p BluRay',
+             'seeds': 20, 'quality': {'label': '1080p', 'score': 120}},
+            {'info_hash': 'f' * 40, 'title': 'Paranormal.Activity.2009.720p.BluRay.x264',
+             'seeds': 1, 'quality': {'label': '720p', 'score': 50}}]
+        ghost = self._ghost(title='Paranormal Activity', year=2009)
+        self._scanner()._recover_wanted_via_debrid([], [ghost], {})
+        assert [a['info_hash'] for a in wire['adds']] == ['f' * 40]
+
+    @pytest.mark.parametrize('title,release', [
+        ('The Pack', 'The.Pack.2015.1080p.BluRay.x264'),
+        ('Wolf Pack', 'Wolf Pack 2023 1080p WEB-DL'),
+        ('The Collection', 'The.Collection.2012.1080p.BluRay'),
+    ])
+    def test_a_film_named_like_a_pack_is_not_a_pack(self, wire, title, release):
+        wire['torrentio'] = [{'info_hash': 'a' * 40, 'title': release, 'seeds': 10,
+                              'quality': {'label': '1080p', 'score': 100}}]
+        self._scanner()._recover_wanted_via_debrid([], [self._ghost(title=title)], {})
+        assert [a['info_hash'] for a in wire['adds']] == ['a' * 40]
+
+    def test_movie_add_carries_its_target_key(self, wire):
+        self._scanner()._recover_wanted_via_debrid([], [self._ghost()], {})
+        assert wire['adds'][0]['expect']['key'] == 'tt1234567'
+
+    def test_release_wrong_for_this_target_is_never_added_again(self, wire, monkeypatch):
+        import utils.library as lib
+        monkeypatch.setattr(lib, 'is_wanted_wrong',
+                            lambda key, h: key == 'tt1234567' and h == 'a' * 40)
+        self._scanner()._recover_wanted_via_debrid([], [self._ghost()], {})
+        assert [a['info_hash'] for a in wire['adds']] == ['b' * 40]
+
+    def test_known_wrong_hash_counts_as_no_result_for_the_fallback(self, wire, monkeypatch):
+        """Torrentio's only result is the hash already wrong for this
+        target — Prowlarr must still be asked."""
+        import utils.library as lib
+        wire['torrentio'] = wire['torrentio'][:1]
+        monkeypatch.setattr(lib, 'is_wanted_wrong', lambda key, h: h == 'a' * 40)
+        asked = []
+        monkeypatch.setattr(LibraryScanner, '_prowlarr_fallback_candidates',
+                            lambda self, *a, **k: asked.append(a[0]) or [])
+        self._scanner()._recover_wanted_via_debrid([], [self._ghost()], {})
+        assert asked == ['The Substance']
+
+    def test_episode_add_says_which_episode_it_wants(self, wire):
+        wire['torrentio'] = [
+            {'info_hash': 'a' * 40, 'title': 'Broadchurch.S01E01.1080p.WEB',
+             'seeds': 10, 'quality': {'label': '1080p', 'score': 100}}]
+        shows = [{'title': 'Broadchurch', 'source': 'wanted',
+                  'imdb_id': 'tt2249364', 'season_data': []}]
+        self._scanner()._recover_wanted_via_debrid(shows, [], {})
+        expect = wire['adds'][0]['expect']
+        assert (expect['kind'], expect['season'], expect['episode']) == ('tv', 1, 1)
+
     @staticmethod
     def _arrs(radarr_queued=(), sonarr_queued=(), radarr_error=None,
               sonarr_error=None, radarr_grabs=None, sonarr_grabs=None):
@@ -9828,6 +9901,8 @@ class TestWantedSeasonPackRecovery:
         assert add['service'] == 'torbox'
         assert add['cause'] == 'wanted_tb_recovered'
         assert add['media_title'] == 'The Americans'
+        # A season pack is judged on the season, not the first missing episode.
+        assert (add['expect']['season'], add['expect']['episode']) == (3, None)
 
     def test_single_episode_fallback_when_no_pack(self, wire):
         wire['torrentio'] = [
@@ -9981,6 +10056,8 @@ class _FakeRdClient:
         # pre-existing torrent, or None to model an info fetch failure.
         from datetime import datetime, timezone
         self.info_added = datetime.now(timezone.utc).isoformat()
+        # ``files`` in torrent_info — what the add delivered (empty: unknown)
+        self.info_files = []
 
     def probe_file(self, tid):
         self.probe_calls.append(tid)
@@ -9994,7 +10071,8 @@ class _FakeRdClient:
         self.info_calls.append(tid)
         if self.info_added is None:
             return None
-        return {'id': tid, 'status': 'downloaded', 'added': self.info_added}
+        return {'id': tid, 'status': 'downloaded', 'added': self.info_added,
+                'files': list(self.info_files)}
 
     def select_files(self, tid):
         return True
@@ -10169,6 +10247,45 @@ class TestWantedRdRecovery:
         sc = self._scanner()
         sc._recover_wanted_via_debrid([], self._movie(), {})
         assert wire['rescue_calls'][0]['info_hash'] == 'a' * 40
+
+    def _trilogy(self, wire, monkeypatch):
+        import utils.blocklist as bl
+        import utils.search as search
+        monkeypatch.setattr(search, '_rejected_hashes', {})
+        wire['blocked'] = []
+        monkeypatch.setattr(bl, 'add', lambda h, t, reason='', source='manual':
+                            wire['blocked'].append((h, reason)) or 'id')
+        wire['cache_cached'] = False
+        wire['rd_client'].info_files = [
+            {'path': f'/Atividade Paranormal Dual - Trilogia/Atividade Paranormal {n} - Dual.avi',
+             'bytes': sz, 'selected': 1} for n, sz in ((1, 790_000_000), (2, 890_000_000),
+                                                         (3, 900_000_000))]
+
+    def test_rd_hit_of_the_wrong_content_is_rejected(self, wire, monkeypatch):
+        self._trilogy(wire, monkeypatch)
+        sc = self._scanner()
+        sc._recover_wanted_via_debrid([], self._movie(), {})
+        causes = self._causes(wire)
+        assert ('failed', 'wanted_wrong_content') in causes
+        assert ('debrid_add', 'wanted_rd_recovered') not in causes
+        assert wire['rd_client'].delete_calls == ['RDTID1']
+        # Wrong for this film only: remembered for it, never blocklisted
+        # (the pack is right for the trilogy, and for the search page).
+        from utils.library import is_wanted_wrong
+        import utils.search as search
+        assert is_wanted_wrong('tt1234567', 'a' * 40)
+        assert not is_wanted_wrong('tt7654321', 'a' * 40)
+        assert wire['blocked'] == [] and search._rejected_hashes == {}
+        failed = [e for e in wire['events'] if e['type'] == 'failed'][0]
+        assert '3 films' in failed['meta']['reason']
+
+    def test_rd_wrong_content_already_in_the_account_is_kept(self, wire, monkeypatch):
+        self._trilogy(wire, monkeypatch)
+        wire['rd_client'].info_added = '2020-01-01T00:00:00+00:00'
+        self._scanner()._recover_wanted_via_debrid([], self._movie(), {})
+        assert wire['rd_client'].delete_calls == []
+        from utils.library import is_wanted_wrong
+        assert is_wanted_wrong('tt1234567', 'a' * 40)
 
     def test_rd_miss_memoized_for_seven_days(self, wire):
         wire['cache_cached'] = False
@@ -11822,3 +11939,150 @@ def test_a_fast_lane_folder_counts_as_torbox_for_the_disc_rip_cleanup(monkeypatc
     assert LibraryScanner._on_torbox_mounts('/data/torbox_fast/Rel', '/data/torbox')
     assert LibraryScanner._on_torbox_mounts('/data/torbox/Rel', '/data/torbox')
     assert not LibraryScanner._on_torbox_mounts('/data/zurgarr/movies/Rel', '/data/torbox')
+
+
+class TestReleaseMatchesTitleYearsAndSequels:
+    """Wanted recovery for "Paranormal Activity" (Radarr 2009, premiered
+    2007) threw out all 94 releases named 2007 and then added a Portuguese
+    trilogy pack: the film's second year must count, and for a movie a
+    sequel riding the title prefix must not."""
+
+    def test_secondary_year_counts(self):
+        assert _release_matches_title('Paranormal.Activity.2007.1080p.BluRay.x264',
+                                      'Paranormal Activity', media_year=2009,
+                                      alt_years=(2007,))
+
+    def test_without_the_secondary_year_it_is_still_refused(self):
+        assert not _release_matches_title('Paranormal.Activity.2007.1080p.BluRay.x264',
+                                          'Paranormal Activity', media_year=2009)
+
+    def test_alt_years_ignore_blanks(self):
+        assert _release_matches_title('Film 2009 1080p', 'Film', media_year=2009,
+                                      alt_years=(None, 0, ''))
+
+    @pytest.mark.parametrize('release,title', [
+        ('Paranormal Activity 2 2010 1080p BluRay', 'Paranormal Activity'),
+        ('Paranormal Activity-2 UnRated BRRip 720p x264', 'Paranormal Activity'),
+        ('Rocky II 1979 1080p', 'Rocky'), ('Dune Part Two 2024 2160p', 'Dune'),
+        ('Saw.III.2006.1080p', 'Saw'), ('Movie Chapter 2 1080p', 'Movie'),
+        ('Movie Vol 3 1080p', 'Movie')])
+    def test_movie_sequel_is_refused(self, release, title):
+        assert not _release_matches_title(release, title, movie=True)
+
+    @pytest.mark.parametrize('release,title', [
+        ('F1.The.Movie.2025.2160p.WEB-DL', 'F1'),
+        ('Paranormal Activity 1080p BluRay x264-REFiNED', 'Paranormal Activity'),
+        ('Amelie.5.1.DTS.1080p', 'Amelie'),
+        ('Paranormal Activity 2 2010 1080p', 'Paranormal Activity 2'),
+        ('Toy Story 3D 1995 1080p', 'Toy Story'),
+    ])
+    def test_movie_non_sequels_still_match(self, release, title):
+        assert _release_matches_title(release, title, movie=True)
+
+    @pytest.mark.parametrize('release', ['Dune Part 1 2021 2160p', 'Dune Part One 2021 2160p',
+                                         'Kill Bill Vol 1 2003 1080p'])
+    def test_part_one_is_the_film_itself(self, release):
+        """Radarr's "Dune" (2021) is released as "Dune Part One"."""
+        title = 'Kill Bill' if release.startswith('Kill') else 'Dune'
+        assert _release_matches_title(release, title, movie=True)
+
+    @pytest.mark.parametrize('release,title,year', [
+        ('Scream.5.2022.1080p', 'Scream', 2022), ('Rambo.IV.2008.1080p', 'Rambo', 2008),
+        ('Fast.and.Furious.4.2009.1080p', 'Fast and Furious', 2009)])
+    def test_numbered_title_in_the_films_own_year_is_the_film(self, release, title, year):
+        assert _release_matches_title(release, title, media_year=year, movie=True)
+
+    def test_four_point_oh_audio_is_not_a_sequel(self):
+        assert _release_matches_title('Amelie.4.0.AC3.1080p', 'Amelie', movie=True)
+
+    def test_title_with_a_four_digit_number(self):
+        assert _release_matches_title('Blade.Runner.2049.2017.1080p', 'Blade Runner 2049',
+                                      media_year=2017, movie=True)
+
+    def test_roman_and_arabic_numerals_are_the_same_title(self):
+        assert _release_matches_title('Gladiator.2.2024.1080p', 'Gladiator II',
+                                      media_year=2024, movie=True)
+
+    def test_own_year_exemption_needs_the_year_right_after_the_number(self):
+        """"Death Note 2: The Last Name" came out the same year as "Death Note"."""
+        assert not _release_matches_title('Death.Note.2.The.Last.Name.2006.1080p', 'Death Note',
+                                          media_year=2006, movie=True)
+
+    def test_own_year_exemption_uses_the_main_year_only(self):
+        assert not _release_matches_title('Film.2.2010.1080p', 'Film', media_year=2009,
+                                          alt_years=(2010,), movie=True)
+
+    def test_v_is_a_word_not_five(self):
+        assert not _release_matches_title('5.Days.at.Memorial.S01E01.1080p', 'V')
+
+    @pytest.mark.parametrize('release,title', [
+        ('V.H.S.2012.1080p.BluRay', 'V/H/S'), ('S.W.A.T.2003.1080p', 'S.W.A.T.'),
+        ('E.T.the.Extra-Terrestrial.1982.1080p', 'E.T. the Extra-Terrestrial'),
+        ('1923.S01E01.1080p.WEB', '1923'), ('1883.S01.1080p', '1883')])
+    def test_dotted_and_year_titles_match(self, release, title):
+        assert _release_matches_title(release, title)
+
+    def test_sequel_rule_is_movie_only(self):
+        """Anime/TV names carry bare numbers ("Show 5") — never refused here."""
+        assert _release_matches_title('Paranormal Activity 2 1080p', 'Paranormal Activity')
+
+
+def test_radarr_ghost_carries_the_secondary_year():
+    from utils.library import _apply_radarr_wanted_movies
+    movies = []
+    with _fake_radarr([{'id': 1, 'tmdbId': 1, 'title': 'Paranormal Activity', 'qualityProfileId': 4,
+                        'year': 2009, 'secondaryYear': 2007, 'monitored': True, 'hasFile': False}]):
+        _apply_radarr_wanted_movies(movies)
+    assert movies[0]['_secondary_year'] == 2007
+
+
+class TestIsMoviePack:
+    @pytest.mark.parametrize('name', [
+        'Atividade Paranormal Dual - Trilogia',
+        'Paranormal.Activity.Pack.1080p.BluRay.x264-SCC',
+        'Paranormal Activity 2009 2in1 BluRay 1080p x264 DTS-WiKi',
+        'Paranormal.Activity.Series.1-4.Complete.Bluray.1080p.DTS-HD.x264',
+        'La Trilogie Matrix 1080p', 'Trilogía del Dólar 1080p', 'Coleção Shrek 1080p',
+        'Saw Collection 2004-2010 1080p'])
+    def test_pack(self, name):
+        from utils.library import _is_movie_pack
+        assert _is_movie_pack(name, 'Some Film')
+
+    @pytest.mark.parametrize('name,title', [
+        ('Paranormal.Activity.2007.1080p.BluRay.x264', 'Paranormal Activity'),
+        ('Movie.2019.DDP5.1.1080p', 'Movie'), ('Back.to.the.Future.1985.1080p', 'Back to the Future'),
+        ('The.Pack.2015.1080p', 'The Pack'), ('Wolf Pack 2023 1080p', 'Wolf Pack'),
+        ('The.Collection.2012.1080p', 'The Collection'),
+        ('Movie.2019.Criterion.Collection.1080p', 'Movie'),
+        ('Film 2020 Steelbook Collection 1080p', 'Film'), ('Film 2020 Extended Collection', 'Film'),
+        ('Film 2020 Remastered Collection', 'Film'), ('Film.2020.1080p.x264-Collection', 'Film'),
+        ('Film.2020.1080p.x264-PACK', 'Film'),
+        ('Beauty.and.the.Beast.1991.Signature.Collection.1080p', 'Beauty and the Beast')])
+    def test_single_film(self, name, title):
+        from utils.library import _is_movie_pack
+        assert not _is_movie_pack(name, title)
+
+
+def test_wrong_mark_is_refreshed_while_it_is_used(tmp_path):
+    """A mark the filter keeps hitting must not expire 30 days after it was
+    made (a monthly re-add of the same wrong release)."""
+    import importlib
+    from utils import attempt_ledger
+    importlib.reload(attempt_ledger)
+    attempt_ledger.init(config_dir=str(tmp_path))
+    try:
+        from utils.library import mark_wanted_wrong, is_wanted_wrong
+        assert mark_wanted_wrong('tt1', 'a' * 40)
+        before = attempt_ledger.get('wantedwrong:tt1:' + 'a' * 40)
+        assert is_wanted_wrong('tt1', 'a' * 40)
+        assert attempt_ledger.get('wantedwrong:tt1:' + 'a' * 40) > before
+    finally:
+        attempt_ledger._file_path = None
+        attempt_ledger._state = {}
+
+
+def test_wrong_mark_without_a_ledger_reports_failure(monkeypatch):
+    from utils import attempt_ledger
+    from utils.library import mark_wanted_wrong
+    monkeypatch.setattr(attempt_ledger, 'bump', lambda key: 0)
+    assert mark_wanted_wrong('tt1', 'a' * 40) is False

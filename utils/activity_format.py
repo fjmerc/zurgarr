@@ -461,6 +461,12 @@ def _fmt_disc_rip_rejected(ev, meta):
     return 'Rejected — no usable media files', 'Rejected — no usable media files'
 
 
+def _fmt_wanted_wrong_content(ev, meta):
+    why = meta.get('reason')
+    msg = 'Rejected — not what was wanted' + (f': {why}' if why else '')
+    return msg, msg
+
+
 def _fmt_debrid_add_failed(ev, meta):
     err = meta.get('error', 'unknown error')
     return f'Debrid add failed — {err}', f'Debrid add failed — {err}'
@@ -661,6 +667,7 @@ _CAUSE_FORMATTERS = {
     'plex_superseded_removed': _fmt_plex_superseded_removed,
     'import_misfiled': _fmt_import_misfiled,
     'disc_rip_rejected': _fmt_disc_rip_rejected,
+    'wanted_wrong_content': _fmt_wanted_wrong_content,
     'debrid_add_failed': _fmt_debrid_add_failed,
     'debrid_add_via_search': _fmt_debrid_add_via_search,
     'wanted_tb_recovered': _fmt_wanted_tb_recovered,
@@ -898,6 +905,7 @@ FORMATTER_JS = r"""
       return 'Grabbed for ' + (m.grabbed_title || '?') + ' but ' + arr + ' imported it into ' + (m.imported_title || '?');
     },
     disc_rip_rejected: function(){ return 'Rejected — no usable media files'; },
+    wanted_wrong_content: function(ev,m){ return 'Rejected — not what was wanted' + (m.reason ? ': ' + m.reason : ''); },
     debrid_add_failed: function(ev,m){ return 'Debrid add failed — ' + (m.error || 'unknown error'); },
     debrid_add_via_search: function(ev,m){ return 'Added to ' + (m.service || 'debrid') + ' via search'; },
     wanted_tb_recovered: function(ev,m){ return 'Recovered Wanted — added cached copy on ' + (m.service || 'TorBox'); },

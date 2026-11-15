@@ -106,6 +106,9 @@ class MetricsRegistry:
         _emit(lines, 'blackhole_disc_rip_rejected_total',
               'Disc-rip releases rejected by the blackhole', 'counter',
               [('', self.get_counter('blackhole_disc_rip_rejected'))])
+        _emit(lines, 'wanted_wrong_content_rejected_total',
+              'Wanted recovery adds rejected for delivering the wrong content', 'counter',
+              [('', self.get_counter('wanted_wrong_content_rejected'))])
         _emit(lines, 'blackhole_symlink_created_total',
               'Symlinks created by the blackhole', 'counter',
               [('', self.get_counter('blackhole_symlink_created'))])

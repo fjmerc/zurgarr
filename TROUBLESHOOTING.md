@@ -21,6 +21,7 @@ isn't here, open a [GitHub issue](https://github.com/fjmerc/zurgarr/issues).
 - [A TorBox grab is ready but takes a long time to reach Plex](#a-torbox-grab-is-ready-but-takes-a-long-time-to-reach-plex)
 - [A new TorBox title's link points at `/mnt/debrid_torbox_fast`](#a-new-torbox-titles-link-points-at-mntdebrid_torbox_fast)
 - [A requested title stays Wanted: "result(s) in neither English nor …"](#a-requested-title-stays-wanted-results-in-neither-english-nor-)
+- [A strange title appears in the Library (a pack, a foreign name) and the film stays Wanted](#a-strange-title-appears-in-the-library-a-pack-a-foreign-name-and-the-film-stays-wanted)
 - [Plex shows a title but Sonarr/Radarr still say it's missing](#plex-shows-a-title-but-sonarrradarr-still-say-its-missing)
 - [A download for one show is stuck under a same-name show in Sonarr ("Not an upgrade")](#a-download-for-one-show-is-stuck-under-a-same-name-show-in-sonarr-not-an-upgrade)
 - [Plex shows the same episode or movie two or more times](#plex-shows-the-same-episode-or-movie-two-or-more-times)
@@ -319,6 +320,34 @@ Fix: nothing, if you don't want the dub — it looks again after 6 hours and
 Sonarr/Radarr keep searching. To accept other languages for one title, give it
 a profile whose language is "Any" in Radarr (or, in Sonarr, a profile without
 a "Language: Not Original" custom format scored below the minimum).
+
+## A strange title appears in the Library (a pack, a foreign name) and the film stays Wanted
+
+Symptom: the Library page lists a cloud-only title you never asked for — a
+collection, or a foreign name such as "Atividade Paranormal Dual Trilogia" —
+while the film it was for stays Wanted; Activity may show "Rejected — not
+what was wanted: 3 films in one download, not the single film wanted".
+
+Cause: Wanted recovery added a cached copy whose name looked right but whose
+contents weren't the film (a Portuguese trilogy of the first three films for
+the single 2009 *Paranormal Activity*). zurgarr can't link a three-film pack
+to one film, so it sat in the debrid account. It got picked because the
+release year check ignored the film's second year (Radarr: 2009, premiered and
+named 2007), which threw out almost every proper copy.
+
+Fix: none needed now. Wanted recovery counts a film's second year (Radarr's
+"secondary year"), skips packs (trilogy, "Pack", "2in1", "Series 1-4") and
+sequels ("Title 2", "Title II", "Part Two") for a single film, and checks what
+an add delivered: three numbered films of one series ("X 1", "X 2", "X 3"), or
+the plain title beside "X 2", for one film — or episode files that all name an
+episode and none of them the one wanted — are removed from the debrid account
+when the add provably made them (one already in the account is kept) and never
+added for that title again. If a verdict looks wrong, Retry the title on the
+Stuck tab (Activity → Stuck) to undo it. Versions of one film, extras, and
+file names that don't say which film or episode they are never count against
+an add, and a rejected copy can still be added from the search page or for
+another title. A leftover from before this change can be deleted from the
+Library page (Remove) or from your debrid account directly.
 
 ## Plex shows a title but Sonarr/Radarr still say it's missing
 

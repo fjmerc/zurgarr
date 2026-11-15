@@ -1318,6 +1318,164 @@ def _release_scope(name, is_tv=None):
     return ('episode' if eps else 'season'), season, eps
 
 
+# A file that is an extra, not a feature: Plex's "-trailer"-style suffixes
+# and a scene sample's trailing ".sample".
+_EXTRA_FILE_RE = re.compile(
+    r'-(?:trailer|sample|featurette|behindthescenes|deleted|interview|scene|short|other)$'
+    r'|[._ ]sample$', re.IGNORECASE)
+# Folders that hold a film's extras (Plex's names, plus common others).
+_EXTRA_DIRS = {'featurettes', 'extras', 'behind the scenes', 'deleted scenes', 'interviews',
+               'scenes', 'shorts', 'trailers', 'other', 'others', 'bonus', 'specials',
+               'sample', 'samples'}
+# The parts of one film split across files ("Film.CD1.avi", "Film Part 2").
+_STACK_PART_RE = re.compile(r'[\s._-]*(?:cd|dis[ck]|part[ei]?|pt|teil|del|ep)[\s._-]*\d{1,2}(?!\d)',
+                            re.IGNORECASE)
+# A duplicate file's "(2)" suffix ("Film (2).mkv") — the same file twice.
+_DUP_FILE_SUFFIX_RE = re.compile(r'\s*\(\d\)\s*$')
+# Words that tell versions of one film apart, never films apart: editions,
+# 3D layouts, audio/language tags, quality — dropped before comparing names.
+_VERSION_WORDS = frozenset("""
+    theatrical extended directors director dc cut unrated uncut remastered remaster
+    imax special edition final ultimate collectors criterion version alternate alt
+    original open matte 3d sbs hsbs ou hou tab htab dual multi audio dubbed dublado
+    legendado subbed sub subs eng english ita italian spa spanish castellano latino
+    lat fre french vf vff truefrench ger german deu por portuguese pt br ptbr rus
+    russian hin hindi jpn japanese kor korean chi chinese dut dutch
+    2160p 1080p 720p 576p 480p 4k uhd hdr hdr10 dv sdr bluray bdrip brrip web webdl
+    webrip dl x264 x265 hevc h264 h265 avc remux""".split())
+# A file this share of the largest video (and at least this big) is a film.
+_FEATURE_SHARE = 0.6
+_FEATURE_MIN_BYTES = 300 * 1000 ** 2
+
+
+def files_with_sizes(info, debrid):
+    """``[(path, size or None)]`` from a TorBox or Real-Debrid torrent info
+    response (``wrong_content``'s input); ``[]`` for anything else."""
+    try:
+        if debrid == 'torbox':
+            files = (info.get('data') or {}).get('files')
+            return [(f['name'], f.get('size')) for f in files or ()
+                    if isinstance(f, dict) and f.get('name')]
+        if debrid == 'realdebrid':
+            files = info.get('files')
+            return [(f['path'], f.get('bytes')) for f in files or ()
+                    if isinstance(f, dict) and f.get('path') and f.get('selected') == 1]
+    except (AttributeError, TypeError):
+        return []
+    return []
+
+
+# The number of a film in its series, as the last word of its name.
+_SERIES_NUMBER = {'1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7, '8': 8, '9': 9,
+                  'i': 1, 'ii': 2, 'iii': 3, 'iv': 4, 'vi': 6, 'vii': 7, 'viii': 8, 'ix': 9,
+                  'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6,
+                  'seven': 7, 'eight': 8, 'nine': 9}
+
+
+def _film_in_series(path):
+    """``(series name, number or None, plain)`` for a video file —
+    "Film.2.2010.mkv" is ("film", 2, True), "Atividade Paranormal 2 -
+    Dual.avi" ("atividade paranormal", 2, False), "Film.2010.1080p.mkv"
+    ("film", None, True): the parsed title without accents, stacking parts,
+    a copy's "(2)", years and version words (``_VERSION_WORDS``).  The
+    number is the title's last word when it is one and doesn't follow a
+    version word ("Version 2", "Cut 2" are versions); *plain* is False when
+    version words had to be dropped from the end to reach it ("2 - Dual",
+    "2.Audio" — a numbered film, or a second audio version)."""
+    import unicodedata
+    stem = os.path.splitext(os.path.basename(str(path)))[0]
+    stem = _STACK_PART_RE.sub('', _DUP_FILE_SUFFIX_RE.sub('', stem))
+    name, _season, _tv = parse_release_name(stem)
+    text = unicodedata.normalize('NFKD', (name or stem)).encode('ascii', 'ignore').decode().lower()
+    raw = [t for t in re.split(r'[^a-z0-9]+', text)
+           if t and not re.fullmatch(r'(?:19|20)\d{2}', t)]
+    end = len(raw)
+    while end and raw[end - 1] in _VERSION_WORDS:
+        end -= 1
+    number, plain = None, end == len(raw)
+    if end > 1 and raw[end - 1] in _SERIES_NUMBER and raw[end - 2] not in _VERSION_WORDS:
+        number = _SERIES_NUMBER[raw[end - 1]]
+        raw = raw[:end - 1] + raw[end:]
+    return ' '.join(t for t in raw if t not in _VERSION_WORDS), number, plain
+
+
+def wrong_content(files, expect):
+    """Why what a Wanted add delivered isn't what it was added for, or None.
+
+    *files* is ``[(path, size or None), ...]`` from the debrid's torrent
+    info; *expect* is ``{'kind': 'movie'}`` or ``{'kind': 'tv', 'season':
+    n, 'episode': n or None}`` (None: judge nothing).  Only clear evidence
+    counts — unknown sizes, or episode files with no SxxEyy marker, are
+    never judged wrong:
+
+    - a movie: feature-length videos of a numbered series — three numbered
+      films ("X 1", "X 2", "X 3"; ``_film_in_series``), or the plain title
+      beside "X 2" — the Portuguese "Paranormal Activity" trilogy added for
+      the single 2009 film.  "X 1" + "X 2" alone may be one film in two
+      halves and is not judged.  Videos
+      that differ any other way (1080p + 2160p, Theatrical + Extended,
+      "Logan" + "Logan Noir", a dub under a translated title, a double
+      feature) are versions or companions of a film and never judged;
+    - TV: video files that ALL name seasons/episodes, none of them the
+      target (one file that doesn't say — "01 - Pilot", "3x05" — leaves the
+      torrent unjudged).
+    """
+    if not expect:
+        return None
+    videos = [(str(p), s) for p, s in files or ()
+              if os.path.splitext(str(p))[1].lower() in MEDIA_EXTENSIONS
+              and not _EXTRA_FILE_RE.search(os.path.splitext(os.path.basename(str(p)))[0])
+              and not any(d.strip().lower() in _EXTRA_DIRS
+                          for d in re.split(r'[\\/]', str(p))[:-1])]
+    if not videos:
+        return None
+    if expect.get('kind') == 'movie':
+        sized = [(p, s) for p, s in videos if isinstance(s, (int, float)) and s > 0]
+        if len(sized) < 2:
+            return None
+        largest = max(s for _p, s in sized)
+        floor = max(largest * _FEATURE_SHARE, _FEATURE_MIN_BYTES)
+        numbers = {}
+        for p, s in sized:
+            if s >= floor:
+                series, n, plain = _film_in_series(p)
+                if series:
+                    numbers.setdefault(series, set()).add((n, plain))
+        for nums in numbers.values():
+            explicit = {n for n, _plain in nums if n is not None}
+            bare = any(n is None for n, _plain in nums)
+            # Three numbered films, or the plain title beside a plainly
+            # numbered "X 2": a series.  "X 1" + "X 2" alone may be one film
+            # in two halves, "X" + "X 2 Audio" a second audio version.
+            if len(explicit) >= 3 or (bare and any(n >= 2 and plain for n, plain in nums
+                                                   if n is not None)):
+                films = len(explicit) + (bare and 1 not in explicit)
+                return f'{films} films in one download, not the single film wanted'
+        return None
+    if expect.get('kind') == 'tv':
+        season, episode = expect.get('season'), expect.get('episode')
+        if season is None:
+            return None
+        marked = []
+        for p, _s in videos:
+            _n, s_no, _tv = parse_release_name(os.path.basename(p))
+            if s_no is None:
+                return None     # a file that doesn't say — the torrent can't be judged
+            marked.append((s_no, _parse_episodes(os.path.basename(p)), os.path.basename(p)))
+        if not marked:
+            return None
+        if episode is None:
+            if any(s_no == season for s_no, _e, _p in marked):
+                return None
+            return f'no episode of season {season} in it'
+        if any(s_no == season and (not eps or episode in eps
+                                   or re.search(rf'E0*{episode}(?!\d)', p, re.IGNORECASE))
+               for s_no, eps, p in marked):
+            return None
+        return f'S{season:02d}E{episode:02d} is not in it'
+    return None
+
+
 def _scope_label(scope):
     """Human-readable form of a ``_release_scope`` tuple for log lines."""
     kind, season, eps = scope
@@ -2421,6 +2579,13 @@ class BlackholeWatcher:
             for f in filenames
         )
 
+    def _files_with_sizes(self, info, debrid=None):
+        """``[(path, size or None)]`` for a debrid torrent info response —
+        TorBox ``data.files[].name/size``, Real-Debrid's selected
+        ``files[].path/bytes``; ``[]`` when the shape is unexpected."""
+        debrid = debrid or self.debrid_service
+        return files_with_sizes(info, debrid)
+
     def _extract_filenames_from_info(self, info, debrid=None):
         """Extract flat list of filenames from a debrid torrent info response.
 
@@ -3489,33 +3654,44 @@ class BlackholeWatcher:
         return None
 
     def _reject_no_media(self, torrent_id, info, debrid, api_key, label, preexisting,
-                         since=None, source='Blackhole'):
+                         since=None, source='Blackhole', why=None, wanted_key=None):
         """A ready torrent with no recognized media file (a disc rip, or a
-        fake release such as a lone '.exe'): blocklist its hash so no path
-        picks it again, delete it from the debrid only when it is provably
-        this add's — not *preexisting*, and created at or after *since* (an
-        add of a hash the account already holds returns the older torrent) —
-        and record what actually happened."""
+        fake release such as a lone '.exe') — or, with *why*, one a Wanted
+        add delivered that isn't what it was added for (``wrong_content``):
+        blocklist its hash so no path picks it again (with *why*: remember it
+        as wrong for the Wanted target *wanted_key* only — it may be right for
+        another title), delete it from the debrid only when it is provably
+        this add's — not *preexisting*, and
+        created at or after *since* (an add of a hash the account already
+        holds returns the older torrent) — and record what actually
+        happened."""
+        reason = f'not what was wanted: {why}' if why else 'no usable media files'
+        cause = 'wanted_wrong_content' if why else 'disc_rip_rejected'
         from utils.debrid_routing import created_since
         names = {'torbox': 'TorBox', 'realdebrid': 'Real-Debrid', 'alldebrid': 'AllDebrid'}
         where = names.get(debrid, debrid)
         _mt, _ep = _enrich_for_history(label) if _history else (None, None)
         bl_hash = self._extract_hash_from_info(info, debrid=debrid)
-        if bl_hash:
+        marked = False
+        if why:
+            from utils.library import mark_wanted_wrong
+            marked = bool(bl_hash) and mark_wanted_wrong(wanted_key, bl_hash)
+        elif bl_hash:
             try:
                 from utils.search import remember_rejected_hash
-                remember_rejected_hash(debrid, bl_hash)
+                remember_rejected_hash(debrid, bl_hash, reason)
             except Exception:
                 pass
         blocked = False
-        if bl_hash and _blocklist and str(os.environ.get('BLOCKLIST_AUTO_ADD', 'true')).lower() == 'true':
-            _blocklist.add(bl_hash, label, reason='no usable media files', source='auto')
+        if (not why and bl_hash and _blocklist
+                and str(os.environ.get('BLOCKLIST_AUTO_ADD', 'true')).lower() == 'true'):
+            _blocklist.add(bl_hash, label, reason=reason, source='auto')
             blocked = True
             if _history:
                 _history.log_event('blocklist_added', label, episode=_ep, source='blackhole',
-                                   detail='Auto-blocklisted: no usable media files',
+                                   detail=f'Auto-blocklisted: {reason}',
                                    meta={'cause': 'auto_blocklist_added',
-                                         'blocklist_reason': 'no usable media files',
+                                         'blocklist_reason': reason,
                                          'info_hash': bl_hash},
                                    media_title=_mt)
         ours = not preexisting and created_since(self._creation_record(info, debrid), since)
@@ -3538,26 +3714,38 @@ class BlackholeWatcher:
             fate = f"couldn't be removed from {where} — delete it there by hand"
         else:
             fate = f'kept on {where} (it may have been in the account before this add)'
-        done = ('blocklisted and ' if blocked else '') + fate
-        logger.warning(f"[blackhole] No recognized media files in {label} — {done}.")
+        if why:
+            done = ("won't be added for this title again and " if marked else '') + fate
+        else:
+            done = ('blocklisted and ' if blocked else '') + fate
+        if why:
+            logger.warning(f"[blackhole] {label} is not what it was added for ({why}) — {done}.")
+        else:
+            logger.warning(f"[blackhole] No recognized media files in {label} — {done}.")
         if _history:
+            meta = {'cause': cause, 'provider': debrid, 'torrent_id': torrent_id}
+            if why:
+                meta['reason'] = why
             _history.log_event('failed', label, episode=_ep, source='blackhole',
-                               detail='Rejected: no usable media files',
-                               meta={'cause': 'disc_rip_rejected',
-                                     'provider': debrid,
-                                     'torrent_id': torrent_id},
+                               detail=f'Rejected: {reason}', meta=meta,
                                media_title=_mt)
         try:
             from utils.metrics import metrics
-            metrics.inc('blackhole_disc_rip_rejected')
+            metrics.inc('wanted_wrong_content_rejected' if why else 'blackhole_disc_rip_rejected')
         except Exception:
             pass
         if _notify:
-            _notify('download_error', f'{source}: No Media Files',
-                    f'{label} contains no recognized media files. {done[0].upper() + done[1:]}.',
-                    level='warning')
+            if why:
+                _notify('download_error', f'{source}: Wrong Content',
+                        f'{label} is not what it was added for ({why}). '
+                        f'{done[0].upper() + done[1:]}.', level='warning')
+            else:
+                _notify('download_error', f'{source}: No Media Files',
+                        f'{label} contains no recognized media files. '
+                        f'{done[0].upper() + done[1:]}.', level='warning')
 
-    def _watch_added_torrent(self, torrent_id, title='', preexisting=True, added_at=None):
+    def _watch_added_torrent(self, torrent_id, title='', preexisting=True, added_at=None,
+                             expect=None):
         """Get a TorBox torrent zurgarr added itself (Wanted recovery, the
         search page) into the library as soon as TorBox lists it; True once
         the library scan linked it.
@@ -3575,7 +3763,9 @@ class BlackholeWatcher:
         A ready torrent with no video (a fake release) is rejected like a
         blackhole grab's: blocklisted, and deleted from TorBox only when
         *preexisting* is False — the add confirmed it wasn't in the account —
-        and TorBox created it at or after *added_at*.
+        and TorBox created it at or after *added_at*.  With *expect* (what a
+        Wanted add was for — see ``wrong_content``), a delivery that clearly
+        isn't it (three films for one) gets the same treatment.
         """
         label = title or torrent_id
         api_key = self._api_key_for('torbox')
@@ -3603,6 +3793,13 @@ class BlackholeWatcher:
             self._reject_no_media(torrent_id, info, 'torbox', api_key, label,
                                   preexisting=preexisting, since=added_at,
                                   source='TorBox add')
+            return False
+        why = wrong_content(self._files_with_sizes(info, debrid='torbox'), expect)
+        if why:
+            self._reject_no_media(torrent_id, info, 'torbox', api_key, label,
+                                  preexisting=preexisting, since=added_at,
+                                  source='Wanted recovery', why=why,
+                                  wanted_key=(expect or {}).get('key'))
             return False
         self._admit_to_fast_lane(info)
         release_name = self._extract_release_name(info, debrid='torbox')
@@ -7220,14 +7417,15 @@ def _next_watcher(stopped):
     return None
 
 
-def watch_torbox_add(torrent_id, title='', preexisting=True, added_at=None):
+def watch_torbox_add(torrent_id, title='', preexisting=True, added_at=None, expect=None):
     """Watch a torrent zurgarr just added to TorBox itself until the library
     scan links it (see ``BlackholeWatcher._watch_added_torrent``), in the
     background.  True when a watch started; False with no blackhole in
     symlink mode (nothing to watch with — the scheduled scan picks it up),
     no TorBox key, or the torrent already watched.  *preexisting* False and
     *added_at* (when the add began) let the watch delete it from TorBox if
-    it holds no video and TorBox created it then.
+    it holds no video — or, with *expect* (what a Wanted add was for), isn't
+    what it was added for — and TorBox created it then.
     """
     w = _watcher
     if w is None or not torrent_id:
@@ -7246,7 +7444,7 @@ def watch_torbox_add(torrent_id, title='', preexisting=True, added_at=None):
         try:
             while True:
                 if current._watch_added_torrent(tid, title, preexisting=preexisting,
-                                                added_at=added_at) \
+                                                added_at=added_at, expect=expect) \
                         or not current._stop_event.is_set():
                     return
                 # Stopped: a settings save restarts the blackhole — carry on

@@ -497,7 +497,7 @@ class TestAddToDebrid:
         seen, stamps = [], []
         t0 = time.time()
         monkeypatch.setattr(bh, 'watch_torbox_add',
-                            lambda tid, title='', preexisting=True, added_at=None:
+                            lambda tid, title='', preexisting=True, added_at=None, **k:
                             seen.append(preexisting) or stamps.append(added_at) or True)
         monkeypatch.setattr('utils.search._add_to_tb', lambda magnet, key: {
             'success': True, 'torrent_id': '1', 'error': ''})
@@ -509,6 +509,29 @@ class TestAddToDebrid:
         add_to_debrid('d' * 40, service='torbox', api_key='k')
         assert seen == [False, True, True]
         assert all(t0 <= t <= time.time() for t in stamps)   # when each add began
+
+    def test_torbox_add_tells_the_watch_what_it_was_for(self, monkeypatch):
+        """A Wanted add says what it wants, so the watch can reject a delivery
+        that isn't it; the search page's Add says nothing."""
+        import utils.blackhole as bh
+        seen = []
+        monkeypatch.setattr(bh, 'watch_torbox_add',
+                            lambda tid, title='', **k: seen.append(k.get('expect')) or True)
+        monkeypatch.setattr('utils.search._add_to_tb', lambda magnet, key: {
+            'success': True, 'torrent_id': '1', 'error': ''})
+        add_to_debrid('a' * 40, service='torbox', api_key='k', expect={'kind': 'movie'})
+        add_to_debrid('c' * 40, service='torbox', api_key='k')
+        assert seen == [{'kind': 'movie'}, None]
+
+    def test_rejected_hash_is_refused_with_its_reason(self, monkeypatch):
+        import utils.search as search
+        monkeypatch.setattr(search, '_rejected_hashes', {})
+        search.remember_rejected_hash('torbox', 'a' * 40, 'not what was wanted: 3 films')
+        search.remember_rejected_hash('torbox', 'b' * 40)
+        r = add_to_debrid('a' * 40, service='torbox', api_key='k')
+        assert r['success'] is False and r['error'] == 'Rejected earlier: not what was wanted: 3 films'
+        r = add_to_debrid('b' * 40, service='torbox', api_key='k')
+        assert r['error'] == 'Rejected earlier: no usable media files'
 
     def test_torbox_add_is_watched_until_it_reaches_the_mount(self, monkeypatch, watched):
         monkeypatch.setattr('utils.search._add_to_tb', lambda magnet, key: {

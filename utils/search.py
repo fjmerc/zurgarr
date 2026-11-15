@@ -936,20 +936,30 @@ def remember_added_hash(service, info_hash):
 _rejected_hashes = {}
 
 
-def remember_rejected_hash(service, info_hash):
-    """Record that *info_hash* on *service* held no usable media, so
-    ``add_to_debrid`` never adds it again."""
+def remember_rejected_hash(service, info_hash, reason='no usable media files'):
+    """Record that *info_hash* on *service* was rejected after an add — it
+    held no usable media, or (*reason*) wasn't what a Wanted add was for —
+    so ``add_to_debrid`` never adds it again."""
     if not service or not info_hash:
         return
     h = info_hash.strip().lower()
     if _HASH_RE.match(h):
         with _existing_hashes_lock:
-            _rejected_hashes[(service, h)] = time.time()
+            _rejected_hashes[(service, h)] = (time.time(), reason)
 
 
 def was_rejected(service, info_hash):
     with _existing_hashes_lock:
         return (service, (info_hash or '').strip().lower()) in _rejected_hashes
+
+
+def rejected_reason(service, info_hash):
+    """Why *info_hash* on *service* was rejected, or None."""
+    with _existing_hashes_lock:
+        entry = _rejected_hashes.get((service, (info_hash or '').strip().lower()))
+    if entry is None:
+        return None
+    return entry[1] if isinstance(entry, tuple) else 'no usable media files'
 
 
 def invalidate_existing_hashes_cache(service=None):
@@ -1418,7 +1428,7 @@ def search_torrents(imdb_id, media_type='movie', season=None, episode=None,
 # ---------------------------------------------------------------------------
 
 def add_to_debrid(info_hash, title='', media_title=None, episode=None,
-                  *, service=None, api_key=None, cause=None, source='search'):
+                  *, service=None, api_key=None, cause=None, source='search', expect=None):
     """Add a torrent to a debrid provider via magnet.
 
     Args:
@@ -1437,6 +1447,9 @@ def add_to_debrid(info_hash, title='', media_title=None, episode=None,
         cause: Override the success-event ``meta['cause']`` slug. Defaults to
             ``'debrid_add_via_search'`` for the interactive-search path.
         source: History event ``source`` field (default ``'search'``).
+        expect: What a Wanted add is for (``blackhole.wrong_content``) — the
+            TorBox mount watch rejects a delivery that clearly isn't it.
+            None for the search page's Add (the user's own pick).
 
     Returns:
         {'success': bool, 'torrent_id': str, 'service': str, 'error': str,
@@ -1461,10 +1474,11 @@ def add_to_debrid(info_hash, title='', media_title=None, episode=None,
     # added again, even with BLOCKLIST_AUTO_ADD off — otherwise every
     # Wanted cooldown would re-add and re-delete it.
     if was_rejected(service, lowered):
+        why = rejected_reason(service, lowered) or 'no usable media files'
         logger.info(f"[search] Skipping add: {title or lowered[:16]} was rejected earlier "
-                    f"(no usable media files)")
+                    f"({why})")
         return {'success': False, 'torrent_id': '', 'service': service,
-                'error': 'Rejected earlier: no usable media files'}
+                'error': f'Rejected earlier: {why}'}
 
     # Dedup — skip hashes already on the account.  Default ON because adding
     # the same magnet twice just creates a second torrent entry pointing at
@@ -1536,6 +1550,7 @@ def add_to_debrid(info_hash, title='', media_title=None, episode=None,
         try:
             from utils.blackhole import watch_torbox_add
             watch_torbox_add(result['torrent_id'], title or media_title or '',
+                             expect=expect,
                              preexisting=not confirmed_new, added_at=add_started)
         except Exception as e:
             logger.debug(f"[search] mount watch for {title or lowered[:16]} not started: {e}")

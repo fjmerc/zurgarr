@@ -102,6 +102,9 @@ CAUSE_PLEX_UNAVAILABLE_RESCAN = 'plex_unavailable_rescan'
 # An upgrade replaced a file; zurgarr removed the old Plex version that was
 # left marked unavailable (another version of the item plays).
 CAUSE_PLEX_SUPERSEDED_REMOVED = 'plex_superseded_removed'
+# A Wanted recovery add delivered something other than what it was for
+# (a multi-film pack for one film, other episodes) — rejected.
+CAUSE_WANTED_WRONG_CONTENT = 'wanted_wrong_content'
 CAUSE_USER_TRIGGERED_SEARCH = 'user_triggered_search'
 CAUSE_ROUTING_AUDIT_RETRY = 'routing_audit_retry'
 CAUSE_STALE_GRAB_RETRY = 'stale_grab_retry'
