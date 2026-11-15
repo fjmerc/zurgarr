@@ -680,3 +680,11 @@ class TestRoundTwoGuards:
         d = _local_movie_dir(tmp_path, 'F1 (2025)')
         sc = _movie_scanner([{'title': 'F1', 'year': 2025, 'source': 'local', 'path': str(d)}])
         assert sc.movie_has_local_copy('f1', 2026) is True
+
+
+def test_string_year_on_a_movie_entry_does_not_crash_enforcement(tmp_path):
+    from utils.library import _movie_local_copy_problem
+    d = _local_movie_dir(tmp_path)
+    movie = {'title': 'The Film', 'year': '2026', 'source': 'local', 'path': str(d)}
+    assert _movie_local_copy_problem(movie, {'the film'}, '2026') is None
+    assert _movie_local_copy_problem(movie, {'the film'}, 'n/a') is None

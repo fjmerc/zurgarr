@@ -1933,6 +1933,10 @@ def _movie_local_copy_problem(movie, accept, year=None, alias_norms=None):
     release years); its local folder must name the same film (another year
     — the bare-title merge — or another title is refused); and the folder,
     re-read now, must hold a real video file that isn't a link or an extra."""
+    try:
+        year = int(year) if year else None
+    except (ValueError, TypeError):
+        year = None
     names = _movie_names(movie, alias_norms or {})
     if movie.get('source') not in ('local', 'both') or not accept or not names & accept:
         return 'no local copy in the last library scan'
