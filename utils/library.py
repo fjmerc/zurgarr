@@ -2918,14 +2918,18 @@ _NUMERAL_TOKENS = {'ii': '2', 'iii': '3', 'iv': '4', 'vi': '6', 'vii': '7',
                    'viii': '8', 'ix': '9'}
 
 
-def _title_tokens(text):
+# A title written as dotted/slashed letters ("E.T.", "V/H/S", "S.W.A.T.").
+_DOTTED_TITLE_RE = re.compile(r'(?<![A-Za-z])[A-Za-z][./][A-Za-z](?![A-Za-z])')
+
+
+def _title_tokens(text, join_letters=True):
     """Matching tokens of a title or release name: ``_norm_for_matching``
-    words, a run of single letters joined ("V.H.S" → "vhs", as the title
-    "V/H/S" normalizes), a leading article dropped, Roman numerals as
-    digits."""
+    words, a run of single letters joined when *join_letters* ("V.H.S" →
+    "vhs", as the title "V/H/S" normalizes), a leading article dropped,
+    Roman numerals as digits."""
     tokens, run = [], []
     for t in _norm_for_matching(text or '').split() + ['']:
-        if len(t) == 1 and t.isalpha():
+        if join_letters and len(t) == 1 and t.isalpha():
             run.append(t)
             continue
         if run:
@@ -3071,7 +3075,10 @@ def _release_matches_title(release_title, media_title, media_year=None, alt_year
     parsed, _season, _is_tv = parse_release_name(raw_release)
     media_raw = str(media_title or '')
     media = _BARE_YEAR_RE.sub('', media_raw)
-    rel_tokens = _title_tokens(parsed)
+    # Letters are joined in the release only for a dotted title: "I.T." is
+    # not "It".
+    join = bool(_DOTTED_TITLE_RE.search(media_raw))
+    rel_tokens = _title_tokens(parsed, join)
     media_tokens = _title_tokens(media)
     if not media_tokens:
         return False
@@ -3079,7 +3086,7 @@ def _release_matches_title(release_title, media_title, media_year=None, alt_year
         # The parser cuts a name at its first four-digit number, which can
         # be part of the title ("Blade.Runner.2049.2017", "1923.S01E01") —
         # try the whole name.
-        rel_tokens = _title_tokens(re.sub(r'[._]+', ' ', raw_release))
+        rel_tokens = _title_tokens(re.sub(r'[._]+', ' ', raw_release), join)
         if rel_tokens[:len(media_tokens)] != media_tokens:
             return False
     if media_year is None:
@@ -3101,7 +3108,7 @@ def _release_matches_title(release_title, media_title, media_year=None, alt_year
         # ("Scream.5.2022" for Radarr's "Scream" 2022); otherwise it's
         # another entry ("Death.Note.2.The.Last.Name.2006").  Read on the
         # whole name: the parser cuts it at the year.
-        whole = _title_tokens(re.sub(r'[._]+', ' ', raw_release))
+        whole = _title_tokens(re.sub(r'[._]+', ' ', raw_release), join)
         tail = whole[len(media_tokens):] if whole[:len(media_tokens)] == media_tokens else []
         own = str(known[0]) if known and media_year else None
         if not (own and len(tail) > 1 and tail[1] == own):

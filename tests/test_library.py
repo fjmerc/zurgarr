@@ -12022,6 +12022,10 @@ class TestReleaseMatchesTitleYearsAndSequels:
     def test_dotted_and_year_titles_match(self, release, title):
         assert _release_matches_title(release, title)
 
+    def test_letters_are_joined_only_for_a_dotted_title(self):
+        """"I.T." (2016) is not "It" (2017)."""
+        assert not _release_matches_title('I.T.2016.1080p.BluRay', 'It', media_year=2017)
+
     def test_sequel_rule_is_movie_only(self):
         """Anime/TV names carry bare numbers ("Show 5") — never refused here."""
         assert _release_matches_title('Paranormal Activity 2 1080p', 'Paranormal Activity')
