@@ -320,7 +320,8 @@ def build_data():
              (_plex_configured(), 'a Plex address and token')),
          'short': 'Brings back items Plex marked unavailable during a mount outage.',
          'text': 'If a cloud folder blipped and Plex marked items unavailable, it rescans those '
-                 'folders once their files are back.',
+                 'folders once their files are back. It also removes the old copy Plex keeps '
+                 'after Sonarr or Radarr upgrade a file, when another copy plays.',
          'links': [['tbmount', 'plex'], ['rdmount', 'plex']]},
         {'key': 'mountcheck', 'code': 'M', 'title': 'Mount check',
          'when': interval('mount_liveness', 'MOUNT_LIVENESS_INTERVAL'),

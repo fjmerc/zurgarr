@@ -4548,7 +4548,9 @@ function _postRemoveDebrid(title, year, mediaType) {
         // finish the removal automatically once the downloads land.
         // Resolve the truthy 'deferred' sentinel so applyPreference()
         // saves the preference instead of discarding it.
-        _showMsg('Nothing deleted yet: ' + keptList.length + ' torrent(s) are the only cloud copy of episodes without a local file. They will be removed automatically once the downloads land.', 'info');
+        _showMsg(mediaType === 'movie'
+          ? 'Nothing deleted yet: the cloud copy may be this movie\'s only copy (' + (keptList[0].kept_reason || 'no real local copy found') + '). Prefer Local is saved and removes it once a real local copy is in place, when preferences are enforced.'
+          : 'Nothing deleted yet: ' + keptList.length + ' torrent(s) are the only cloud copy of episodes without a local file. Prefer Local is saved and removes them once the downloads land, when preferences are enforced.', 'info');
         return 'deferred';
       }
       var em = 'No debrid torrents found for this title.';
@@ -4579,7 +4581,7 @@ function _postRemoveDebrid(title, year, mediaType) {
             // yet, but the preference is still the right call: it will
             // finish converging once the downloads land. Resolve the
             // truthy 'deferred' sentinel so the caller saves the pref.
-            _showMsg(res2.d.message || 'Nothing deleted yet: all requested items are the only cloud copy of episodes without a local file. They will be removed automatically once the downloads land.', 'info');
+            _showMsg(res2.d.message || 'Nothing deleted yet: all requested items are the only cloud copy of episodes without a local file. Prefer Local is saved and removes them once the downloads land, when preferences are enforced.', 'info');
             resolve('deferred');
           } else if (res2.d.status === 'partial') {
             var nFailed = (res2.d.failed || []).length;

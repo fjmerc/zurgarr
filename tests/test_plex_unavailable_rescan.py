@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from utils import scheduled_tasks
-from utils.plex_versions import PartRef, PlexError
+from utils.plex_versions import MediaRef, PartRef, PlexError
 
 
 class FakePlex:
@@ -22,6 +22,17 @@ class FakePlex:
         self.scans = []
         self.waits = []
         self.listings = 0
+        self.deleted = []
+        # Per-item version state for the superseded-version clean-up: by
+        # default no item has another version, so nothing is ever removed.
+        self.status = {}
+        self.status_seq = {}   # rating key -> list of later media_status answers
+        self.deletion_allowed = True
+        self.section_count = 1
+        self.status_reads = []
+
+    def sections(self, media_type):
+        return [(str(i), ['/plex/' + media_type]) for i in range(self.section_count)]
 
     def auto_empty_trash(self):
         return self.empty_trash
@@ -42,6 +53,23 @@ class FakePlex:
         self.waits.append((section, timeout))
         return self.idle
 
+    def media_deletion_allowed(self):
+        return self.deletion_allowed
+
+    def media_status(self, rating_key):
+        self.status_reads.append(rating_key)
+        seq = self.status_seq.get(rating_key)
+        if seq and len([r for r in self.status_reads if r == rating_key]) > 1:
+            return list(seq.pop(0))
+        return list(self.status.get(rating_key, []))
+
+    def delete_media(self, rating_key, media_id):
+        self.deleted.append((rating_key, media_id))
+        self.status[rating_key] = [m for m in self.status[rating_key]
+                                   if m.media_id != media_id]
+        for mt in self.marked:
+            self.marked[mt] = [p for p in self.marked[mt] if p.media_id != media_id]
+
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
@@ -57,7 +85,15 @@ def env(tmp_path, monkeypatch):
                         lambda: [('/mnt/debrid/', str(mount))])
     scheduled_tasks._plex_rescan_held.clear()
     scheduled_tasks._plex_rescan_cursor.clear()
+    scheduled_tasks._plex_prune_held.clear()
+    monkeypatch.setattr(scheduled_tasks, '_plex_prune_halted', False)
+    monkeypatch.setattr(scheduled_tasks, '_tidy_halted', False)
+    monkeypatch.setattr(scheduled_tasks, '_PLEX_PRUNE_HALT', str(tmp_path / 'prune_halt.json'))
+    monkeypatch.setattr(scheduled_tasks, '_DUPLICATE_TIDY_HALT', str(tmp_path / 'tidy_halt.json'))
+    monkeypatch.setattr(scheduled_tasks, '_DUPLICATE_TIDY_PENDING',
+                        str(tmp_path / 'tidy_pending.json'))
     yield tmp_path
+    scheduled_tasks._plex_prune_held.clear()
     scheduled_tasks._plex_rescan_held.clear()
     scheduled_tasks._plex_rescan_cursor.clear()
 
@@ -80,8 +116,9 @@ def _link(env, rel, kind='tv', playable=True, prefix='/mnt/debrid/'):
     return path
 
 
-def _part(rel, section='2', rk='1', mid=None):
-    return PartRef(rk, mid or rk, rel, 0, section)
+def _part(rel, section='2', rk='1', mid=None, deleted_at=1):
+    """A marked part; by default marked long ago (epoch 1)."""
+    return PartRef(rk, mid or rk, rel, 0, section, deleted_at)
 
 
 EP1 = 'Andor (2022)/Season 01/Andor - S01E01.mkv'
@@ -402,3 +439,332 @@ def test_registered_with_scheduler(monkeypatch):
     monkeypatch.setattr(scheduler, 'get_status', lambda: {})
     scheduled_tasks.register_all()
     assert 'plex_unavailable_rescan' in names
+
+
+# --- Superseded versions: Plex's leftovers after an upgrade -------------
+# Sonarr/Radarr delete the old file when they import a better one; Plex
+# keeps the old version marked unavailable (the red trash can) because
+# auto-empty-trash is off.  Removed only when the old file is truly gone
+# AND the same item has another version that plays.
+
+OLD = 'Fallout (2024)/Season 01/Fallout - S01E02 - WEBDL-ETHEL.mkv'
+NEW = 'Fallout (2024)/Season 01/Fallout - S01E02 - WEBDL-PiA.mkv'
+
+
+def _ghost_plex(old_exists=False, new_exists=True, other=True, **kw):
+    plex = FakePlex({'show': [_part(OLD, rk='5', mid='50')]}, **kw)
+    versions = [MediaRef('50', [OLD], old_exists)]
+    if other:
+        versions.append(MediaRef('51', [NEW], new_exists))
+    plex.status = {'5': versions}
+    return plex
+
+
+def test_removes_superseded_version_when_another_plays(env, monkeypatch):
+    _link(env, NEW)
+    plex = _use(monkeypatch, _ghost_plex())
+    out = scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == [('5', '50')]
+    assert 'removed 1' in out['message']
+
+
+def test_keeps_only_version_even_when_file_is_gone(env, monkeypatch):
+    """The Odyssey case: nothing else plays — removing the user's call."""
+    plex = _use(monkeypatch, _ghost_plex(other=False))
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_keeps_version_whose_link_is_still_there(env, monkeypatch):
+    """A link whose debrid file is missing is a mount outage, not an
+    upgrade — the rescan brings it back; never remove it."""
+    _link(env, NEW)
+    _link(env, OLD, playable=False)
+    plex = _use(monkeypatch, _ghost_plex())
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_keeps_version_when_the_other_one_does_not_play(env, monkeypatch):
+    """Plex says the other version exists, but its link's file is gone."""
+    _link(env, NEW, playable=False)
+    plex = _use(monkeypatch, _ghost_plex())
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_keeps_version_plex_now_sees_again(env, monkeypatch):
+    _link(env, NEW)
+    plex = _use(monkeypatch, _ghost_plex(old_exists=True))
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_keeps_version_whose_paths_changed(env, monkeypatch):
+    """Plex re-pointed the marked version at another path since it was
+    listed — delete only a version still naming exactly the gone file."""
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.status['5'][0] = MediaRef('50', [OLD, 'Fallout (2024)/Season 01/x.mkv'], False)
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_nothing_removed_when_plex_forbids_deletion(env, monkeypatch):
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.deletion_allowed = False
+    _use(monkeypatch, plex)
+    out = scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+    assert 'deletion' in out['message'].lower()
+
+
+def test_nothing_removed_while_library_is_unreadable(env, monkeypatch):
+    """A stale network share reads as everything gone — never act on it."""
+    _link(env, NEW)
+    plex = _use(monkeypatch, _ghost_plex())
+    monkeypatch.setattr(scheduled_tasks, '_listdir_with_timeout',
+                        lambda path, timeout: (_ for _ in ()).throw(TimeoutError()))
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_nothing_removed_while_plex_empties_its_own_trash(env, monkeypatch):
+    _link(env, NEW)
+    plex = _use(monkeypatch, _ghost_plex(empty_trash=True))
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_superseded_movie_version_removed(env, monkeypatch):
+    old, new = 'Heat (1995)/Heat 720p.mkv', 'Heat (1995)/Heat 1080p.mkv'
+    _link(env, new, kind='movies')
+    plex = FakePlex({'movie': [_part(old, section='1', rk='9', mid='90')]})
+    plex.status = {'9': [MediaRef('90', [old], False), MediaRef('91', [new], True)]}
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == [('9', '90')]
+
+
+def test_removals_capped_per_run(env, monkeypatch):
+    monkeypatch.setattr(scheduled_tasks, '_PLEX_PRUNE_MAX', 1)
+    old2 = 'Fallout (2024)/Season 01/Fallout - S01E03 - WEBDL-ETHEL.mkv'
+    new2 = 'Fallout (2024)/Season 01/Fallout - S01E03 - WEBDL-PiA.mkv'
+    _link(env, NEW)
+    _link(env, new2)
+    plex = FakePlex({'show': [_part(OLD, rk='5', mid='50'), _part(old2, rk='6', mid='60')]})
+    plex.status = {'5': [MediaRef('50', [OLD], False), MediaRef('51', [NEW], True)],
+                   '6': [MediaRef('60', [old2], False), MediaRef('61', [new2], True)]}
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert len(plex.deleted) == 1
+
+
+def test_one_failed_removal_does_not_stop_the_rest(env, monkeypatch):
+    old2 = 'Fallout (2024)/Season 01/Fallout - S01E03 - WEBDL-ETHEL.mkv'
+    new2 = 'Fallout (2024)/Season 01/Fallout - S01E03 - WEBDL-PiA.mkv'
+    _link(env, NEW)
+    _link(env, new2)
+    plex = FakePlex({'show': [_part(OLD, rk='5', mid='50'), _part(old2, rk='6', mid='60')]})
+    plex.status = {'5': [MediaRef('50', [OLD], False), MediaRef('51', [NEW], True)],
+                   '6': [MediaRef('60', [old2], False), MediaRef('61', [new2], True)]}
+    real_delete = plex.delete_media
+
+    def flaky(rk, mid):
+        if rk == '5':
+            raise PlexError('boom')
+        real_delete(rk, mid)
+    plex.delete_media = flaky
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == [('6', '60')]
+
+
+def test_history_event_for_removed_versions(env, monkeypatch):
+    _link(env, NEW)
+    _use(monkeypatch, _ghost_plex())
+    with patch('utils.history.log_event') as log:
+        scheduled_tasks.plex_unavailable_rescan()
+    calls = [c for c in log.call_args_list if c.args[0] == 'plex_cleanup']
+    assert len(calls) == 1
+    assert calls[0].args[1] == 'Fallout (2024)'
+    meta = calls[0].kwargs['meta']
+    assert meta['cause'] == 'plex_superseded_removed'
+    assert meta['count'] == 1 and meta['media_type'] == 'show'
+
+
+def test_unreadable_deletion_setting_keeps_all_but_still_rescans(env, monkeypatch):
+    _link(env, NEW)
+    _link(env, EP1)
+    plex = _ghost_plex()
+    plex.marked['show'].append(_part(EP1, rk='1'))
+
+    def boom():
+        raise PlexError('prefs down')
+    plex.media_deletion_allowed = boom
+    _use(monkeypatch, plex)
+    out = scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+    assert plex.scans == [('2', SEASON)] and out['status'] == 'success'
+
+
+def test_keeps_version_marked_too_recently(env, monkeypatch):
+    """Plex marked it moments ago — wait a day before believing it."""
+    import time as _t
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.marked['show'] = [_part(OLD, rk='5', mid='50', deleted_at=int(_t.time()))]
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_keeps_version_never_given_a_mark_time(env, monkeypatch):
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.marked['show'] = [_part(OLD, rk='5', mid='50', deleted_at=0)]
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_keeps_version_whose_replacement_is_in_another_folder(env, monkeypatch):
+    """Not what an upgrade leaves — leave it to the user."""
+    other = 'Fallout (2024)/Season 01 extra/Fallout - S01E02 - WEBDL-PiA.mkv'
+    _link(env, other)
+    plex = _ghost_plex()
+    plex.status['5'][1] = MediaRef('51', [other], True)
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_keeps_version_when_its_path_cannot_be_read(env, monkeypatch):
+    """A permission/I-O error is not "the file is gone"."""
+    _link(env, NEW)
+    plex = _use(monkeypatch, _ghost_plex())
+    real_lstat = os.lstat
+    old_path = str(env / 'tv' / OLD)
+
+    def lstat(path, *a, **k):
+        if str(path) == old_path:
+            raise PermissionError(13, 'denied')
+        return real_lstat(path, *a, **k)
+    monkeypatch.setattr(scheduled_tasks.os, 'lstat', lstat)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_keeps_version_when_second_read_shows_it_back(env, monkeypatch):
+    """The read right before the delete is a new one, and it wins."""
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.status_seq = {'5': [[MediaRef('50', [OLD], True), MediaRef('51', [NEW], True)]]}
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+    assert plex.status_reads.count('5') == 2
+
+
+def test_keeps_version_when_second_read_loses_the_replacement(env, monkeypatch):
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.status_seq = {'5': [[MediaRef('50', [OLD], False), MediaRef('51', [NEW], False)]]}
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_nothing_removed_while_duplicate_tidy_is_stopped(env, monkeypatch):
+    _link(env, NEW)
+    (env / 'tidy_halt.json').write_text('{}')
+    plex = _use(monkeypatch, _ghost_plex())
+    out = scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == [] and 'tidy is stopped' in out['message']
+
+
+def test_item_with_a_pending_tidy_follow_up_is_left_to_the_tidy(env, monkeypatch):
+    import json
+    _link(env, NEW)
+    (env / 'tidy_pending.json').write_text(json.dumps({'tv': [{'rating_key': '5'}],
+                                                       'movie': []}))
+    plex = _use(monkeypatch, _ghost_plex())
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_nothing_removed_with_more_than_one_plex_library_of_the_type(env, monkeypatch):
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.section_count = 2
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == []
+
+
+def test_kept_copy_vanishing_after_a_removal_stops_the_clean_up(env, monkeypatch):
+    """Tripwire: the kept copy's file is gone right after a delete (what
+    Plex's media deletion could do) — stop, write the halt file, alert, and
+    remove nothing more, this run or the next."""
+    old2 = 'Fallout (2024)/Season 01/Fallout - S01E03 - WEBDL-ETHEL.mkv'
+    new2 = 'Fallout (2024)/Season 01/Fallout - S01E03 - WEBDL-PiA.mkv'
+    new_link = _link(env, NEW)
+    _link(env, new2)
+    plex = FakePlex({'show': [_part(OLD, rk='5', mid='50'), _part(old2, rk='6', mid='60')]})
+    plex.status = {'5': [MediaRef('50', [OLD], False), MediaRef('51', [NEW], True)],
+                   '6': [MediaRef('60', [old2], False), MediaRef('61', [new2], True)]}
+    real_delete = plex.delete_media
+
+    def deleting_too_much(rk, mid):
+        real_delete(rk, mid)
+        if rk == '5':
+            os.unlink(new_link)
+    plex.delete_media = deleting_too_much
+    _use(monkeypatch, plex)
+    with patch('utils.notifications.notify') as notify:
+        out = scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == [('5', '50')]
+    assert (env / 'prune_halt.json').exists()
+    assert notify.called and notify.call_args.args[0] == 'health_error'
+    assert 'stopped' in out['message']
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == [('5', '50')]
+
+
+def test_item_with_nothing_playable_is_held_not_reread_every_run(env, monkeypatch):
+    plex = _use(monkeypatch, _ghost_plex(other=False))
+    scheduled_tasks.plex_unavailable_rescan()
+    scheduled_tasks.plex_unavailable_rescan()
+    assert plex.status_reads.count('5') == 1
+
+
+def test_removals_reach_history_even_if_a_later_item_blows_up(env, monkeypatch):
+    old2 = 'Fallout (2024)/Season 01/Fallout - S01E03 - WEBDL-ETHEL.mkv'
+    _link(env, NEW)
+    plex = FakePlex({'show': [_part(OLD, rk='5', mid='50'), _part(old2, rk='6', mid='60')]})
+    plex.status = {'5': [MediaRef('50', [OLD], False), MediaRef('51', [NEW], True)]}
+    real_status = plex.media_status
+
+    def status(rk):
+        if rk == '6':
+            raise RuntimeError('unexpected')
+        return real_status(rk)
+    plex.media_status = status
+    _use(monkeypatch, plex)
+    with patch('utils.history.log_event') as log, pytest.raises(RuntimeError):
+        scheduled_tasks.plex_unavailable_rescan()
+    assert any(c.args[0] == 'plex_cleanup' for c in log.call_args_list)
+
+
+def test_plex_failing_on_the_libraries_list_skips_the_type_not_the_run(env, monkeypatch):
+    _link(env, EP1)
+    plex = FakePlex({'show': [_part(EP1)]})
+
+    def boom(media_type):
+        raise PlexError('down')
+    plex.sections = boom
+    _use(monkeypatch, plex)
+    out = scheduled_tasks.plex_unavailable_rescan()
+    assert out['status'] == 'success' and plex.scans == [('2', SEASON)]

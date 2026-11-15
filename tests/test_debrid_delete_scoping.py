@@ -325,6 +325,9 @@ def test_confirm_endpoint_uses_provider_error_reason_on_outage(
         def debrid_only_episodes(self, norm):
             return set()
 
+        def show_in_index(self, norm):
+            return True
+
     monkeypatch.setattr('utils.library.get_scanner', lambda: _FakeScanner())
     monkeypatch.setattr(
         'utils.debrid_client.find_torrents_by_title_multi',
@@ -340,3 +343,340 @@ def test_confirm_endpoint_uses_provider_error_reason_on_outage(
     assert len(skipped) == 1
     assert 'could not be queried' in skipped[0]['reason']
     assert 'not found' not in skipped[0]['reason']
+
+
+# --- Movie parity: never delete a movie's only copy ---------------------
+# Shows refuse to delete the sole cloud copy of an episode with no local
+# file; movies had no such check, so "remove debrid copy" on a movie with
+# no local file deleted the only copy (The Odyssey, 2026-11-05).
+
+def _movie_scanner(movies, alias_norms=None):
+    from utils.library import LibraryScanner
+    scanner = LibraryScanner.__new__(LibraryScanner)  # no full init
+    scanner._lock = threading.Lock()
+    scanner._path_lock = threading.Lock()
+    scanner._alias_norms = alias_norms or {}
+    scanner._cache = {'movies': movies, 'shows': []}
+    return scanner
+
+
+def _local_movie_dir(tmp_path, name='The Film (2026)', real=True):
+    d = tmp_path / name
+    d.mkdir()
+    if real:
+        (d / 'The Film 2026.mkv').write_bytes(b'x' * 2048)
+    else:
+        target = tmp_path / 'debrid.mkv'
+        target.write_bytes(b'x' * 2048)
+        (d / 'The Film 2026.mkv').symlink_to(target)
+    return d
+
+
+class TestMovieHasLocalCopy:
+    def test_real_local_file_counts(self, tmp_path):
+        d = _local_movie_dir(tmp_path)
+        sc = _movie_scanner([{'title': 'The Film', 'year': 2026, 'source': 'both',
+                              'local_path': str(d)}])
+        assert sc.movie_has_local_copy('the film', 2026) is True
+
+    def test_local_only_item_uses_path(self, tmp_path):
+        d = _local_movie_dir(tmp_path)
+        sc = _movie_scanner([{'title': 'The Film', 'year': 2026, 'source': 'local',
+                              'path': str(d)}])
+        assert sc.movie_has_local_copy('the film', 2026) is True
+
+    def test_debrid_only_movie_is_not_a_local_copy(self, tmp_path):
+        sc = _movie_scanner([{'title': 'The Film', 'year': 2026, 'source': 'debrid',
+                              'path': '/mnt/debrid/The Film'}])
+        assert sc.movie_has_local_copy('the film', 2026) is False
+
+    def test_symlink_is_not_a_local_copy(self, tmp_path):
+        d = _local_movie_dir(tmp_path, real=False)
+        sc = _movie_scanner([{'title': 'The Film', 'year': 2026, 'source': 'both',
+                              'local_path': str(d)}])
+        assert sc.movie_has_local_copy('the film', 2026) is False
+
+    def test_file_gone_since_scan_is_not_a_local_copy(self, tmp_path):
+        d = _local_movie_dir(tmp_path)
+        for f in d.iterdir():
+            f.unlink()
+        sc = _movie_scanner([{'title': 'The Film', 'year': 2026, 'source': 'both',
+                              'local_path': str(d)}])
+        assert sc.movie_has_local_copy('the film', 2026) is False
+
+    def test_other_year_does_not_count(self, tmp_path):
+        d = _local_movie_dir(tmp_path, 'The Film (1997)')
+        sc = _movie_scanner([{'title': 'The Film', 'year': 1997, 'source': 'local',
+                              'path': str(d)}])
+        assert sc.movie_has_local_copy('the film', 2026) is False
+
+    def test_alias_title_counts(self, tmp_path):
+        d = _local_movie_dir(tmp_path)
+        sc = _movie_scanner([{'title': 'Film Canonical', 'year': 2026, 'source': 'local',
+                              'path': str(d)}],
+                            alias_norms={'the film': {'film canonical'}})
+        assert sc.movie_has_local_copy('the film', 2026) is True
+
+    def test_no_scan_yet_fails_closed(self):
+        sc = _movie_scanner([])
+        sc._cache = None
+        assert sc.movie_has_local_copy('the film', 2026) is False
+
+
+class _MovieScanner:
+    def __init__(self, has_local):
+        self._has_local = has_local
+
+    def aliases_for(self, norm):
+        return set()
+
+    def movie_has_local_copy(self, norm, year=None):
+        return self._has_local
+
+    def movie_local_copy_problem(self, norm, year=None):
+        return None if self._has_local else "no real local video file (links and extras don't count)"
+
+    def refresh(self):
+        pass
+
+
+def _movie_torrent(tid='7'):
+    return {'id': tid, 'filename': 'The.Film.2026.1080p.WEB-DL.mkv', 'hash': 'h',
+            'parsed_title': 'the film', 'year': 2026, 'service': 'torbox'}
+
+
+def test_preview_keeps_movie_with_no_local_copy(status_server_harness, monkeypatch):
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _MovieScanner(False))
+    monkeypatch.setattr('utils.debrid_client.has_configured_debrid', lambda: True)
+    monkeypatch.setattr('utils.debrid_client.find_torrents_by_title_multi',
+                        lambda norms, target_year=None: ([_movie_torrent()], {}))
+    status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid', {'title': 'The Film', 'year': 2026, 'type': 'movie'})
+    assert status == 200
+    assert body['count'] == 0
+    assert [k['id'] for k in body['kept']] == ['7']
+    assert 'local' in body['kept'][0]['kept_reason']
+
+
+def test_confirm_refuses_movie_with_no_local_copy(status_server_harness, monkeypatch):
+    deleted = []
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _MovieScanner(False))
+    monkeypatch.setattr('utils.debrid_client.find_torrents_by_title_multi',
+                        lambda norms, target_year=None: ([_movie_torrent()], {}))
+    monkeypatch.setattr('utils.debrid_client.delete_torrents_multi',
+                        lambda items: (deleted.extend(items), (len(items), []))[1])
+    status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid/confirm',
+        {'items': [{'id': '7', 'service': 'torbox'}], 'title': 'The Film',
+         'year': 2026, 'type': 'movie'})
+    assert status == 200
+    assert body['status'] == 'skipped'
+    assert deleted == []
+    assert 'movie' in body['message']
+
+
+def test_confirm_refuses_movie_when_scanner_missing(status_server_harness, monkeypatch):
+    monkeypatch.setattr('utils.library.get_scanner', lambda: None)
+    status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid/confirm',
+        {'items': [{'id': '7', 'service': 'torbox'}], 'title': 'The Film', 'type': 'movie'})
+    assert status == 503
+
+
+def test_confirm_deletes_movie_with_local_copy(status_server_harness, monkeypatch):
+    deleted = []
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _MovieScanner(True))
+    monkeypatch.setattr('utils.debrid_client.find_torrents_by_title_multi',
+                        lambda norms, target_year=None: ([_movie_torrent()], {}))
+    fake = lambda items: (deleted.extend(items), (len(items), []))[1]
+    monkeypatch.setattr('utils.debrid_client.delete_torrents_multi', fake)
+    status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid/confirm',
+        {'items': [{'id': '7', 'service': 'torbox'}], 'title': 'The Film',
+         'year': 2026, 'type': 'movie'})
+    assert status == 200
+    assert body['status'] == 'removed'
+    assert deleted == [{'id': '7', 'service': 'torbox'}]
+
+
+def test_movie_has_local_copy_rejects_empty_title(tmp_path):
+    """An empty title must never match a movie lacking `_parsed_title`."""
+    d = _local_movie_dir(tmp_path)
+    sc = _movie_scanner([{'title': 'The Film', 'year': 2026, 'source': 'local',
+                          'path': str(d)}])
+    assert sc.movie_has_local_copy('', None) is False
+
+
+def test_movie_has_local_copy_tolerates_bad_cached_year(tmp_path):
+    d = _local_movie_dir(tmp_path)
+    sc = _movie_scanner([{'title': 'The Film', 'year': 'n/a', 'source': 'local',
+                          'path': str(d)}])
+    assert sc.movie_has_local_copy('the film', 2026) is True
+
+
+def test_confirm_requires_title_for_movies(status_server_harness, monkeypatch):
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _MovieScanner(True))
+    status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid/confirm',
+        {'items': [{'id': '7', 'service': 'torbox'}], 'title': '', 'type': 'movie'})
+    assert status == 400
+
+
+def test_confirm_refuses_movie_ids_not_in_a_fresh_listing(status_server_harness, monkeypatch):
+    """Title A has a local copy, but the ids sent belong to movie B — never
+    delete an id the fresh listing for this title doesn't contain."""
+    deleted = []
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _MovieScanner(True))
+    monkeypatch.setattr('utils.debrid_client.find_torrents_by_title_multi',
+                        lambda norms, target_year=None: ([_movie_torrent('7')], {}))
+    monkeypatch.setattr('utils.debrid_client.delete_torrents_multi',
+                        lambda items: (deleted.extend(items), (len(items), []))[1])
+    status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid/confirm',
+        {'items': [{'id': '99', 'service': 'torbox'}], 'title': 'The Film',
+         'year': 2026, 'type': 'movie'})
+    assert body['status'] == 'skipped' and deleted == []
+    assert 'not found' in body['skipped'][0]['reason']
+
+
+class TestMovieRealLocalCopy:
+    """The lock-free check shared by the Library page and enforcement."""
+
+    def _m(self, folder, title='The Film', year=2026, source='local', **kw):
+        key = 'local_path' if source == 'both' else 'path'
+        return dict({'title': title, 'year': year, 'source': source, key: str(folder)}, **kw)
+
+    def test_same_named_film_of_another_year_does_not_vouch(self, tmp_path):
+        """Debrid Dune (2021) merged by bare title with a local Dune (1984)."""
+        from utils.library import _movie_real_local_copy
+        d = _local_movie_dir(tmp_path, 'Dune (1984)')
+        movie = self._m(d, title='Dune', year=2021, source='both')
+        assert _movie_real_local_copy(movie, {'dune'}, 2021) is False
+
+    def test_trailer_is_not_the_film(self, tmp_path):
+        from utils.library import _movie_real_local_copy
+        d = tmp_path / 'The Film (2026)'
+        d.mkdir()
+        (d / 'The Film (2026)-trailer.mkv').write_bytes(b'x' * 2048)
+        (d / 'The.Film.2026.sample.mkv').write_bytes(b'x' * 2048)
+        assert _movie_real_local_copy(self._m(d), {'the film'}, 2026) is False
+
+    def test_folder_of_another_title_does_not_vouch(self, tmp_path):
+        from utils.library import _movie_real_local_copy
+        d = _local_movie_dir(tmp_path, 'Other Film (2026)')
+        assert _movie_real_local_copy(self._m(d), {'the film'}, 2026) is False
+
+    def test_folder_named_with_punctuation_variant_counts(self, tmp_path):
+        """Radarr writes "Mission- Impossible" for "Mission: Impossible"."""
+        from utils.library import _movie_real_local_copy
+        d = _local_movie_dir(tmp_path, 'Mission- Impossible (1996)')
+        movie = self._m(d, title='Mission: Impossible', year=1996)
+        assert _movie_real_local_copy(movie, {'mission: impossible'}, 1996) is True
+
+
+def test_movie_has_local_copy_without_year_refuses_ambiguous_titles(tmp_path):
+    a = _local_movie_dir(tmp_path, 'The Film (1997)')
+    sc = _movie_scanner([
+        {'title': 'The Film', 'year': 1997, 'source': 'local', 'path': str(a)},
+        {'title': 'The Film', 'year': 2026, 'source': 'debrid', 'path': '/mnt/d/x'},
+    ])
+    assert sc.movie_has_local_copy('the film', None) is False
+    assert sc.movie_has_local_copy('the film', 1997) is True
+
+
+def test_show_in_index():
+    from utils.library import LibraryScanner
+    scanner = LibraryScanner.__new__(LibraryScanner)
+    scanner._path_lock = threading.Lock()
+    scanner._alias_norms = {}
+    scanner._path_index = {('myshow (2007)', 1, 1): '/d/e1'}
+    assert scanner.show_in_index('myshow') is True
+    assert scanner.show_in_index('the film') is False
+    assert scanner.show_in_index('') is False
+
+
+class _UnknownShowScanner(_MovieScanner):
+    def __init__(self):
+        super().__init__(True)
+
+    def show_in_index(self, norm):
+        return False
+
+    def debrid_only_episodes(self, norm):
+        return set()
+
+
+def test_preview_refuses_show_the_scan_does_not_know(status_server_harness, monkeypatch):
+    """A movie sent as type 'show' must not slip past both guards."""
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _UnknownShowScanner())
+    monkeypatch.setattr('utils.debrid_client.has_configured_debrid', lambda: True)
+    monkeypatch.setattr('utils.debrid_client.find_torrents_by_title_multi',
+                        lambda norms, target_year=None: ([_movie_torrent()], {}))
+    status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid', {'title': 'The Film', 'type': 'show'})
+    assert body['count'] == 0 and len(body['kept']) == 1
+
+
+def test_confirm_refuses_show_the_scan_does_not_know(status_server_harness, monkeypatch):
+    deleted = []
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _UnknownShowScanner())
+    monkeypatch.setattr('utils.debrid_client.find_torrents_by_title_multi',
+                        lambda norms, target_year=None: ([_movie_torrent()], {}))
+    monkeypatch.setattr('utils.debrid_client.delete_torrents_multi',
+                        lambda items: (deleted.extend(items), (len(items), []))[1])
+    status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid/confirm',
+        {'items': [{'id': '7', 'service': 'torbox'}], 'title': 'The Film', 'type': 'show'})
+    assert body['status'] == 'skipped' and deleted == []
+
+
+def test_confirm_outage_message_names_the_provider(status_server_harness, monkeypatch):
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _MovieScanner(True))
+    monkeypatch.setattr('utils.debrid_client.find_torrents_by_title_multi',
+                        lambda norms, target_year=None: ([], {'torbox': 'down'}))
+    status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid/confirm',
+        {'items': [{'id': '7', 'service': 'torbox'}], 'title': 'The Film', 'type': 'movie'})
+    assert 'torbox could not be queried' in body['message']
+
+
+class TestRoundTwoGuards:
+    def test_country_tagged_sibling_is_not_the_bare_show(self):
+        """"Shameless (US)" is a different show from "Shameless"; only a
+        year qualifier ("show (2007)") names the same family."""
+        from utils.library import _debrid_only_keys, LibraryScanner
+        idx = {('shameless (us)', 1, 1): '/d/us', ('shameless (2011)', 2, 1): '/d/y'}
+        assert _debrid_only_keys({'shameless'}, idx, {}) == {(2, 1)}
+        sc = LibraryScanner.__new__(LibraryScanner)
+        sc._path_lock = threading.Lock()
+        sc._alias_norms = {}
+        sc._path_index = {('shameless (us)', 1, 1): '/d/us'}
+        assert sc.show_in_index('shameless') is False
+
+    @pytest.mark.parametrize('name', ['The Big Short.mkv', 'The Interview.mkv', 'The Other.mkv',
+                                      'Some.Film.2020.1080p.BluRay.x264-SCENE.mkv'])
+    def test_film_named_like_an_extras_word_is_still_the_film(self, tmp_path, name):
+        from utils.library import _has_real_media_file
+        (tmp_path / name).write_bytes(b'x' * 1024)
+        assert _has_real_media_file(str(tmp_path)) is ('SCENE' not in name)
+
+    def test_alias_folder_counts_for_enforcement_too(self, tmp_path, monkeypatch):
+        """Radarr folder "Star Wars Episode IV - A New Hope (1977)" for a
+        movie titled "Star Wars" whose alias the scan recorded."""
+        from utils.library import LibraryScanner
+        d = _local_movie_dir(tmp_path, 'Star Wars Episode IV - A New Hope (1977)')
+        sc = LibraryScanner()
+        sc._alias_norms = {'star wars': {'star wars episode iv - a new hope'}}
+        movie = {'title': 'Star Wars', 'year': 1977, 'source': 'both', 'local_path': str(d)}
+        assert sc._movie_prefer_local_ok(movie, 'star wars') is True
+
+    def test_refusal_reason_names_the_problem(self, tmp_path):
+        d = _local_movie_dir(tmp_path, 'Dune (1984)')
+        sc = _movie_scanner([{'title': 'Dune', 'year': 2021, 'source': 'both',
+                              'local_path': str(d)}])
+        assert 'another year' in sc.movie_local_copy_problem('dune', 2021)
+
+    def test_release_year_one_off_still_matches(self, tmp_path):
+        d = _local_movie_dir(tmp_path, 'F1 (2025)')
+        sc = _movie_scanner([{'title': 'F1', 'year': 2025, 'source': 'local', 'path': str(d)}])
+        assert sc.movie_has_local_copy('f1', 2026) is True

@@ -442,6 +442,13 @@ def _fmt_plex_unavailable_rescan(ev, meta):
     return msg, msg
 
 
+def _fmt_plex_superseded_removed(ev, meta):
+    n = meta.get('count') or 1
+    msg = (f"Plex clean-up — removed {n} old version{'s' if n != 1 else ''} "
+           f"left behind by an upgrade")
+    return msg, msg
+
+
 def _fmt_import_misfiled(ev, meta):
     arr = {'sonarr': 'Sonarr', 'radarr': 'Radarr'}.get(
         str(meta.get('arr_service', '')).lower(), 'arr')
@@ -651,6 +658,7 @@ _CAUSE_FORMATTERS = {
     'import_redirected': _fmt_import_redirected,
     'duplicate_link_removed': _fmt_duplicate_link_removed,
     'plex_unavailable_rescan': _fmt_plex_unavailable_rescan,
+    'plex_superseded_removed': _fmt_plex_superseded_removed,
     'import_misfiled': _fmt_import_misfiled,
     'disc_rip_rejected': _fmt_disc_rip_rejected,
     'debrid_add_failed': _fmt_debrid_add_failed,
@@ -880,6 +888,10 @@ FORMATTER_JS = r"""
     plex_unavailable_rescan: function(ev,m){
       var n = m.count || 1;
       return 'Plex rescan — ' + n + ' version' + (n !== 1 ? 's' : '') + ' marked unavailable during a mount outage ' + (n !== 1 ? 'are' : 'is') + ' back';
+    },
+    plex_superseded_removed: function(ev,m){
+      var n = m.count || 1;
+      return 'Plex clean-up — removed ' + n + ' old version' + (n !== 1 ? 's' : '') + ' left behind by an upgrade';
     },
     import_misfiled: function(ev,m){
       var arr = m.arr_service === 'sonarr' ? 'Sonarr' : (m.arr_service === 'radarr' ? 'Radarr' : 'arr');

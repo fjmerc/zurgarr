@@ -1879,6 +1879,118 @@ def arr_title_maps(entries, client, is_tv):
     return by_title, by_norm, by_tmdb
 
 
+# Plex's local-extras file suffixes ("Film (2020)-trailer.mkv" — hyphen
+# only, so "The Big Short.mkv" is still a film) plus a scene sample's
+# trailing ".sample" token — a file named like this is never the film.
+_EXTRAS_FILE_RE = re.compile(
+    r'-(?:trailer|sample|featurette|behindthescenes|deleted|interview|scene'
+    r'|short|other)$|[._ ]sample$', re.IGNORECASE)
+
+
+def _has_real_media_file(path):
+    """True when *path* holds a non-empty media file that is not a link and
+    not an extra (trailer, sample, featurette...).
+
+    The strict "real local copy" test behind deletion guards: a symlink —
+    debrid or otherwise — never counts, and a folder that can't be read
+    counts as holding nothing (unknown must never mean "safe to delete").
+    """
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                stem, ext = os.path.splitext(e.name)
+                if (ext.lower() in MEDIA_EXTENSIONS
+                        and not _EXTRAS_FILE_RE.search(stem)
+                        and not _is_extras_release(stem)
+                        and e.is_file(follow_symlinks=False)
+                        and e.stat(follow_symlinks=False).st_size > 0):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _movie_names(movie, alias_norms):
+    """A movie entry's normalized titles — canonical and debrid-parsed —
+    plus every alias the scan recorded for either (aliases aren't
+    transitive, so each name's own aliases are added)."""
+    names = {_normalize_title(movie.get('title') or ''),
+             _normalize_title(movie.get('_parsed_title') or '')} - {''}
+    out = set(names)
+    for n in names:
+        out |= set(alias_norms.get(n, ()))
+    return out
+
+
+def _movie_local_copy_problem(movie, accept, year=None, alias_norms=None):
+    """Why one library movie entry does NOT vouch for a real local copy of
+    the film named by *accept* (normalized titles) and *year*, or None when
+    it does — lock-free, so the Library page's guard and preference
+    enforcement share it.
+
+    Fails closed: the entry must be local or both and carry one of the
+    accepted titles; a known *year* must match the entry's (±1, as for
+    release years); its local folder must name the same film (another year
+    — the bare-title merge — or another title is refused); and the folder,
+    re-read now, must hold a real video file that isn't a link or an extra."""
+    names = _movie_names(movie, alias_norms or {})
+    if movie.get('source') not in ('local', 'both') or not accept or not names & accept:
+        return 'no local copy in the last library scan'
+    try:
+        m_year = int(movie.get('year') or 0)
+    except (ValueError, TypeError):
+        m_year = 0
+    if year and m_year and not _same_film_year(m_year, year):
+        return f'the local copy is of the {m_year} film'
+    folder = movie.get('local_path') if movie.get('source') == 'both' else movie.get('path')
+    if not folder:
+        return 'no local copy in the last library scan'
+    base = os.path.basename(folder.rstrip(os.sep))
+    folder_title, folder_year = _parse_folder_name(base)
+    film_year = year or m_year
+    if folder_year and film_year and not _same_film_year(folder_year, film_year):
+        return f'the local folder "{base}" is another year\'s film'
+    if folder_title and _norm_for_matching(folder_title) not in {
+            _norm_for_matching(n) for n in accept | names}:
+        return f'the local folder "{base}" names another title'
+    if not _has_real_media_file(folder):
+        return "no real local video file (links and extras don't count)"
+    return None
+
+
+def _movie_real_local_copy(movie, accept, year=None, alias_norms=None):
+    """``_movie_local_copy_problem`` is None."""
+    return _movie_local_copy_problem(movie, accept, year, alias_norms) is None
+
+
+_QUAL_YEAR_RE = re.compile(r'\d{4}\)')
+
+
+def _norm_accepted(n, accept):
+    """*n* is one of *accept*, or one of them qualified by a year — the
+    reboot-family key "show (2007)".  Any other bracket ("show (us)") is a
+    different show."""
+    if n in accept:
+        return True
+    return any(n.startswith(a + ' (') and _QUAL_YEAR_RE.fullmatch(n[len(a) + 2:])
+               for a in accept)
+
+
+def _debrid_only_keys(accept, path_index, local_path_index):
+    """(season, episode) of every indexed debrid episode under the accepted
+    normalized titles (year-qualified "show (2007)" norms included) that has
+    no REAL local copy — none at all, or only a symlink (audit finding #5).
+    Lock-free; callers pass the indexes they hold."""
+    out = set()
+    for key in path_index:
+        n, s, e = key
+        if _norm_accepted(n, accept):
+            lp = local_path_index.get(key)
+            if not lp or os.path.islink(lp):
+                out.add((s, e))
+    return out
+
+
 def _dir_has_media_name(path):
     """True when *path* holds any media-named entry, resolving or not.
 
@@ -3537,6 +3649,7 @@ class LibraryScanner:
         # the memos exist to protect).
         self._load_wanted_memos()
         self._alias_norms = {}     # {norm_title: set of alias norm_titles}
+        self._prefer_local_refusals_logged = set()   # (norm, reason) already logged
         try:
             self._debrid_unavailable_days = int(env_or_default('DEBRID_UNAVAILABLE_THRESHOLD_DAYS', '3'))
         except (ValueError, TypeError):
@@ -4891,17 +5004,71 @@ class LibraryScanner:
         two-lock version could pair an alias set from before a scan with
         a `_path_index` from after it, missing episodes reachable only
         through an alias introduced by that scan."""
-        out = set()
         with self._path_lock:
             accept = {norm} | set(self._alias_norms.get(norm, ()))
-            qual_prefixes = tuple(f'{n} (' for n in accept)
-            for key in self._path_index:
-                n, s, e = key
-                if n in accept or n.startswith(qual_prefixes):
-                    lp = self._local_path_index.get(key)
-                    if not lp or os.path.islink(lp):
-                        out.add((s, e))
-        return out
+            return _debrid_only_keys(accept, self._path_index, self._local_path_index)
+
+    def show_in_index(self, norm):
+        """Whether the last scan indexed any debrid episode under this
+        normalized title (aliases and year-qualified norms included).  A
+        title it doesn't know — a movie sent as a show, or a torrent not
+        scanned yet — must not have its torrents treated as safe to delete."""
+        if not norm:
+            return False
+        with self._path_lock:
+            accept = {norm} | set(self._alias_norms.get(norm, ()))
+            return any(_norm_accepted(n, accept) for n, _s, _e in self._path_index)
+
+    def movie_has_local_copy(self, norm, year=None):
+        """``movie_local_copy_problem`` finds nothing wrong."""
+        return self.movie_local_copy_problem(norm, year) is None
+
+    def movie_local_copy_problem(self, norm, year=None):
+        """Whether a movie has a REAL local copy right now — the movie
+        counterpart of ``debrid_only_episodes``, used to refuse deleting a
+        movie's only debrid copy.  The last scan says which local folder
+        belongs to the title (aliases included; a known year must match);
+        the folder is then re-read so a file removed since the scan, or a
+        debrid symlink, never counts.  Returns None when a real local copy
+        is there, else why not — no scan yet or no title included (fail
+        closed)."""
+        if not norm:
+            return 'no title given'
+
+        try:
+            year = int(year) if year else None
+        except (ValueError, TypeError):
+            year = None
+        with self._path_lock:
+            alias_norms = dict(self._alias_norms)
+        accept = {norm} | set(alias_norms.get(norm, ()))
+        with self._lock:
+            movies = list((self._cache or {}).get('movies') or ())
+        named = [m for m in movies if _movie_names(m, alias_norms) & accept]
+        if not named:
+            return 'not in the last library scan'
+        if not year and len(named) > 1:
+            return 'films of different years share this title and no year was given'
+        problems = [_movie_local_copy_problem(m, accept, year, alias_norms) for m in named]
+        if None in problems:
+            return None
+        return problems[0]
+
+    def _movie_prefer_local_ok(self, movie, norm):
+        """Prefer-local may delete this movie's cloud copy: a real local copy
+        of the same film is there now.  A refusal is logged once per title
+        and reason (per process) — it otherwise repeats every scan."""
+        alias_norms = self._alias_norms
+        accept = {norm} | _movie_names(movie, alias_norms)
+        problem = _movie_local_copy_problem(movie, accept, movie.get('year'), alias_norms)
+        if problem is None:
+            return True
+        key = (norm, problem)
+        if key not in self._prefer_local_refusals_logged:
+            self._prefer_local_refusals_logged.add(key)
+            logger.info("[library] prefer-local for %s: keeping its cloud copy — %s",
+                        movie.get('title'), problem)
+        return False
 
     def get_episode_path(self, normalized_title, season, episode):
         """Get debrid mount path for an episode."""
@@ -5345,14 +5512,24 @@ class LibraryScanner:
                         has_debrid_only = True
                     elif src == 'both':
                         has_both = True
-            # Only safe to delete if there are both-source eps AND no debrid-only eps
-            if has_both and not has_debrid_only:
+            # Only safe to delete if there are both-source eps AND no debrid-only
+            # eps — and no "local" copy is just a link (a show folder holding
+            # real files can also hold zurgarr's debrid links, which the
+            # merge counts as local; audit finding #5).
+            if has_both and not has_debrid_only and not _debrid_only_keys(
+                    {norm} | set(self._alias_norms.get(norm, ())),
+                    path_index, local_path_index):
                 prefer_local_safe[norm] = (show, _seen_debrid_names(
                     (p for (n, _s, _e), p in path_index.items() if n == norm), are_files=True))
 
         for movie in movies:
             norm = _normalize_title(movie['title'])
-            if self._get_pref(norm, preferences) == 'prefer-local' and movie.get('source') == 'both':
+            # The cloud copy goes only when a real local copy of THIS film is
+            # there now — not a link, not an extra, not a same-named film of
+            # another year merged by bare title.
+            if (self._get_pref(norm, preferences) == 'prefer-local'
+                    and movie.get('source') == 'both'
+                    and self._movie_prefer_local_ok(movie, norm)):
                 prefer_local_safe[norm] = (movie, _seen_debrid_names(
                     (movie.get('path'), movie.get('alt_path')), are_files=False))
 

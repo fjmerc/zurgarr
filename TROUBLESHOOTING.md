@@ -27,6 +27,8 @@ isn't here, open a [GitHub issue](https://github.com/fjmerc/zurgarr/issues).
 - [Duplicate tidy stopped: "a kept copy disappeared"](#duplicate-tidy-stopped-a-kept-copy-disappeared)
 - [Duplicate clean-up: "Sonarr/Radarr may hold the wrong file"](#duplicate-clean-up-sonarrradarr-may-hold-the-wrong-file)
 - [Plex shows episodes or movies as "unavailable" after a restart](#plex-shows-episodes-or-movies-as-unavailable-after-a-restart)
+- [Plex shows a red trash can on a poster although the show plays](#plex-shows-a-red-trash-can-on-a-poster-although-the-show-plays)
+- ["Remove cloud copy" on a movie deletes nothing: "only copy of this movie"](#remove-cloud-copy-on-a-movie-deletes-nothing-only-copy-of-this-movie)
 - [Sonarr/Radarr requests fail with "Try again" (temporary failure in name resolution)](#sonarrradarr-requests-fail-with-try-again-temporary-failure-in-name-resolution)
 - [Blackhole: symlinks created but broken](#blackhole-symlinks-created-but-broken)
 - [Stuck ffprobe processes](#stuck-ffprobe-processes)
@@ -573,6 +575,58 @@ trash automatically after every scan" is on (with it on, Plex deletes such
 versions itself). Versions whose file is really gone are left for you to
 remove (Plex: Settings → Troubleshooting → Empty Trash). To clear marks straight away,
 run the `plex_unavailable_rescan` task from the System page.
+
+## Plex shows a red trash can on a poster although the show plays
+
+Symptom: a show or movie poster in Plex is dimmed with a red trash can,
+yet every episode plays.
+
+Cause: Sonarr or Radarr upgraded a file. They delete the old file when
+they import the better one; Plex adds the new copy but keeps the old one
+as a missing version, and with "Empty trash automatically after every scan"
+off it stays until the trash is emptied. One such episode puts the trash
+can on the whole show.
+
+Fix: with `PLEX_REFRESH=true`, the Plex rescan task (10 minutes after
+start, then every 3 hours) removes such a version once Plex has marked it
+for at least a day, nothing is left at its path, and the same episode or
+movie has another version in the same folder that plays — up to 200 a run;
+Activity shows "Plex clean-up". It needs Plex's "Allow media deletion"
+(Settings → Library) on and one Plex library per type (movies, shows);
+otherwise the task result says why and nothing is removed. It also waits
+while the duplicate tidy is stopped. A version whose link is still there
+but whose debrid file is missing is a mount outage, not an upgrade, and is
+rescanned instead (entry above). An item with no other playable version —
+the file is really gone — is left alone: get it again in Sonarr/Radarr, or
+remove it yourself (Plex: the library's ⋯ menu → Empty Trash). To clear
+them straight away, run the `plex_unavailable_rescan` task from the
+System page.
+
+If the task result says the clean-up is stopped, a kept copy disappeared
+right after an old version was removed — the alert and the log name the
+Plex item. Check that title plays (and Sonarr/Radarr's history for it),
+then delete `/config/plex_cleanup_halted.json` to resume.
+
+## "Remove cloud copy" on a movie deletes nothing: "only copy of this movie"
+
+Symptom: choosing "Prefer Local" (or removing the cloud copy) on a movie
+says nothing was deleted because the cloud copy is the movie's only copy.
+
+Cause: zurgarr didn't find a real local copy of that film. It deletes a
+movie's debrid copy only when the movie's local folder holds a non-empty
+video file that is not a link (a link into a debrid mount is the cloud copy
+itself) and not an extra (a `-trailer`, `-sample`, … file), and the folder
+names the same film — same title and, when known, same year. A local
+*Dune (1984)* never vouches for *Dune (2021)*; with two same-named films
+and no year, nothing is deleted.
+
+Fix: get the local copy first — download it locally (Radarr), then try
+again. If you saved "Prefer Local", the cloud copy is removed once the
+local file is in place, when preferences are enforced (automatically with
+`LIBRARY_PREFERENCE_AUTO_ENFORCE=true`, or by running the
+`enforce_preferences` task). If the message names a debrid account that
+couldn't be queried, try again once it answers. If you really mean to
+delete the movie, remove it in Radarr.
 
 ## Sonarr/Radarr requests fail with "Try again" (temporary failure in name resolution)
 

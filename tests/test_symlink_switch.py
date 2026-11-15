@@ -349,6 +349,29 @@ class TestAutoEnforcement:
             season_data.append({'number': sn, 'episode_count': len(by_season[sn]), 'episodes': by_season[sn]})
         return {'title': title, 'source': 'both', 'type': 'show', 'season_data': season_data}
 
+    @staticmethod
+    def _real_local_index(tmp_dir, path_index):
+        """A real (non-link) local file for every indexed debrid episode —
+        what a 'both' episode really has."""
+        out = {}
+        for (n, sn, en) in path_index:
+            p = os.path.join(tmp_dir, 'tv', 'Show (2025)', f'Season {sn:02d}',
+                             f'Show - S{sn:02d}E{en:02d}.mkv')
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, 'wb') as f:
+                f.write(b'x' * 1024)
+            out[(n, sn, en)] = p
+        return out
+
+    @staticmethod
+    def _real_local_movie(tmp_dir, title, year):
+        """A real local copy of the film; returns its folder."""
+        d = os.path.join(tmp_dir, 'movies', f'{title} ({year})')
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, f'{title} ({year}).mkv'), 'wb') as f:
+            f.write(b'x' * 1024)
+        return d
+
     def test_prefer_debrid_switches_both_to_symlink(self, tmp_dir, monkeypatch,
                                                     identity_checks):
         """source=both + prefer-debrid → local file replaced with symlink."""
@@ -469,7 +492,8 @@ class TestAutoEnforcement:
         path_index = {(norm, 1, 1): os.path.join(tmp_dir, 'mount', 'shows', 'Show.S01.mkv',
                                                   'Show.S01E01.mkv')}
         with patch('utils.debrid_client.get_debrid_client', return_value=(mock_client, 'realdebrid')):
-            scanner._enforce_preferences([show], [], preferences, path_index, {})
+            scanner._enforce_preferences([show], [], preferences, path_index,
+                                         self._real_local_index(tmp_dir, path_index))
 
         mock_client.delete_torrent.assert_called_once_with('ABC')
 
@@ -495,7 +519,8 @@ class TestAutoEnforcement:
         ]
         mock_client.delete_torrent.return_value = True
         with patch('utils.debrid_client.get_debrid_client', return_value=(mock_client, 'realdebrid')):
-            scanner._enforce_preferences([show], [], {norm: 'prefer-local'}, path_index, {})
+            scanner._enforce_preferences([show], [], {norm: 'prefer-local'}, path_index,
+                                         self._real_local_index(tmp_dir, path_index))
         mock_client.delete_torrent.assert_called_once_with('S1')
 
     def _prefer_local_movie(self, tmp_dir, monkeypatch, folder, matches):
@@ -507,7 +532,8 @@ class TestAutoEnforcement:
         scanner = self._make_scanner(local_tv, monkeypatch)
         from utils.library import _normalize_title
         movie = {'title': 'Movie', 'year': 2020, 'source': 'both',
-                 'path': os.path.join(tmp_dir, 'mount', 'movies', folder)}
+                 'path': os.path.join(tmp_dir, 'mount', 'movies', folder),
+                 'local_path': self._real_local_movie(tmp_dir, 'Movie', 2020)}
         mock_client = MagicMock()
         mock_client.find_torrents_by_title.return_value = matches
         mock_client.delete_torrent.return_value = True
@@ -551,7 +577,8 @@ class TestAutoEnforcement:
         ]
         mock_client.delete_torrent.return_value = True
         with patch('utils.debrid_client.get_debrid_client', return_value=(mock_client, 'realdebrid')):
-            scanner._enforce_preferences([show], [], {norm: 'prefer-local'}, path_index, {})
+            scanner._enforce_preferences([show], [], {norm: 'prefer-local'}, path_index,
+                                         self._real_local_index(tmp_dir, path_index))
         mock_client.delete_torrent.assert_called_once_with('P')
 
     def test_prefer_local_season_folder_and_mount_dirs_arent_releases(self, tmp_dir, monkeypatch):
@@ -576,7 +603,8 @@ class TestAutoEnforcement:
         ]
         mock_client.delete_torrent.return_value = True
         with patch('utils.debrid_client.get_debrid_client', return_value=(mock_client, 'realdebrid')):
-            scanner._enforce_preferences([show], [], {norm: 'prefer-local'}, path_index, {})
+            scanner._enforce_preferences([show], [], {norm: 'prefer-local'}, path_index,
+                                         self._real_local_index(tmp_dir, path_index))
         mock_client.delete_torrent.assert_called_once_with('P')
 
     def test_prefer_local_movie_keeps_an_unseen_release(self, tmp_dir, monkeypatch):
@@ -589,7 +617,8 @@ class TestAutoEnforcement:
         from utils.library import _normalize_title
         norm = _normalize_title('Movie')
         movie = {'title': 'Movie', 'year': 2020, 'source': 'both',
-                 'path': os.path.join(tmp_dir, 'mount', 'movies', 'Movie.2020.1080p')}
+                 'path': os.path.join(tmp_dir, 'mount', 'movies', 'Movie.2020.1080p'),
+                 'local_path': self._real_local_movie(tmp_dir, 'Movie', 2020)}
         mock_client = MagicMock()
         mock_client.find_torrents_by_title.return_value = [
             {'id': 'M1', 'filename': 'Movie.2020.1080p', 'parsed_title': 'Movie', 'year': 2020},
@@ -858,6 +887,7 @@ class TestAutoEnforcement:
             'type': 'movie',
             # the debrid folder this scan saw (prefer-local only deletes those)
             'path': os.path.join(tmp_dir, 'mount', 'movies', 'Black.Adam.2022.mkv'),
+            'local_path': self._real_local_movie(tmp_dir, 'Black Adam', 2022),
         }
 
         mock_client = MagicMock()
@@ -956,3 +986,78 @@ class TestAutoEnforcement:
         # Local file should still be a real file
         assert os.path.isfile(local_file)
         assert not os.path.islink(local_file)
+
+
+
+class TestPreferLocalNeedsARealLocalCopy:
+    """Prefer-local enforcement deletes debrid torrents; a 'both' item whose
+    "local" copy is only a link, an extra, or another year's film must keep
+    its cloud copy (the Library page's guard otherwise only delays it)."""
+
+    def _scanner(self, tmp_dir, monkeypatch):
+        from utils.library import LibraryScanner
+        local_tv = os.path.join(tmp_dir, 'tv')
+        os.makedirs(local_tv, exist_ok=True)
+        monkeypatch.setenv('BLACKHOLE_LOCAL_LIBRARY_TV', local_tv)
+        monkeypatch.setenv('RCLONE_MOUNT_NAME', '')
+        monkeypatch.setenv('BLACKHOLE_RCLONE_MOUNT', os.path.join(tmp_dir, 'mount'))
+        monkeypatch.setenv('BLACKHOLE_SYMLINK_TARGET_BASE', '/mnt/debrid')
+        monkeypatch.setenv('LIBRARY_PREFERENCE_AUTO_ENFORCE', 'true')
+        scanner = LibraryScanner()
+        scanner._local_tv_path = local_tv
+        return scanner
+
+    def _run(self, scanner, shows, movies, prefs, path_index, local_index, matches):
+        client = MagicMock()
+        client.find_torrents_by_title.return_value = matches
+        client.delete_torrent.return_value = True
+        with patch('utils.debrid_client.get_debrid_client', return_value=(client, 'realdebrid')):
+            scanner._enforce_preferences(shows, movies, prefs, path_index, local_index)
+        return client
+
+    def test_movie_whose_local_copy_is_a_link_keeps_its_torrent(self, tmp_dir, monkeypatch):
+        scanner = self._scanner(tmp_dir, monkeypatch)
+        d = os.path.join(tmp_dir, 'movies', 'Movie (2020)')
+        os.makedirs(d)
+        target = os.path.join(tmp_dir, 'elsewhere.mkv')
+        open(target, 'wb').write(b'x' * 1024)
+        os.symlink(target, os.path.join(d, 'Movie (2020).mkv'))
+        movie = {'title': 'Movie', 'year': 2020, 'source': 'both', 'local_path': d,
+                 'path': os.path.join(tmp_dir, 'mount', 'movies', 'Movie.2020.1080p')}
+        c = self._run(scanner, [], [movie], {'movie': 'prefer-local'}, {}, {}, [
+            {'id': 'M1', 'filename': 'Movie.2020.1080p', 'parsed_title': 'Movie', 'year': 2020}])
+        c.delete_torrent.assert_not_called()
+
+    def test_movie_merged_with_another_years_film_keeps_its_torrent(self, tmp_dir, monkeypatch):
+        scanner = self._scanner(tmp_dir, monkeypatch)
+        d = os.path.join(tmp_dir, 'movies', 'Dune (1984)')
+        os.makedirs(d)
+        open(os.path.join(d, 'Dune (1984).mkv'), 'wb').write(b'x' * 1024)
+        movie = {'title': 'Dune', 'year': 2021, 'source': 'both', 'local_path': d,
+                 'path': os.path.join(tmp_dir, 'mount', 'movies', 'Dune.2021.2160p')}
+        c = self._run(scanner, [], [movie], {'dune': 'prefer-local'}, {}, {}, [
+            {'id': 'D', 'filename': 'Dune.2021.2160p', 'parsed_title': 'Dune', 'year': 2021}])
+        c.delete_torrent.assert_not_called()
+
+    def test_show_episode_whose_local_copy_is_a_link_keeps_its_torrent(self, tmp_dir,
+                                                                       monkeypatch):
+        """A show folder with real files can also hold zurgarr's debrid links;
+        the merge calls those episodes 'both'."""
+        scanner = self._scanner(tmp_dir, monkeypatch)
+        season = os.path.join(tmp_dir, 'tv', 'Show (2025)', 'Season 01')
+        os.makedirs(season)
+        real = os.path.join(season, 'Show - S01E01.mkv')
+        open(real, 'wb').write(b'x' * 1024)
+        link = os.path.join(season, 'Show - S01E02.mkv')
+        os.symlink('/mnt/debrid/shows/Show.S01.1080p/Show.S01E02.mkv', link)
+        from utils.library import _normalize_title
+        norm = _normalize_title('Show')
+        pack = os.path.join(tmp_dir, 'mount', 'shows', 'Show.S01.1080p')
+        path_index = {(norm, 1, 1): os.path.join(pack, 'Show.S01E01.mkv'),
+                      (norm, 1, 2): os.path.join(pack, 'Show.S01E02.mkv')}
+        show = TestAutoEnforcement._make_show(None, 'Show', [(1, 1, 'both'), (1, 2, 'both')])
+        c = self._run(scanner, [show], [], {norm: 'prefer-local'}, path_index,
+                      {(norm, 1, 1): real, (norm, 1, 2): link},
+                      [{'id': 'P', 'filename': 'Show.S01.1080p', 'parsed_title': 'Show',
+                        'year': None}])
+        c.delete_torrent.assert_not_called()

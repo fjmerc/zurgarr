@@ -1845,6 +1845,12 @@ def get_dashboard_html():
     return html
 
 
+def _movie_kept_reason(problem):
+    """A kept movie torrent's reason: why no real local copy vouches for it."""
+    return f'only copy of this movie — {problem}'
+_SHOW_NOT_INDEXED_REASON = 'not a show in the last library scan — refused (fail closed)'
+
+
 def _emit_source_switch(title, from_src, to_src, count, media_type, detail):
     """History + notification for a user-triggered source change. Mirrors
     the scheduled enforce_source_preferences emissions (library.py) so
@@ -2916,8 +2922,26 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                         }))
                         return
                     from utils.debrid_client import filter_safe_torrent_deletes
-                    unsafe = _sc.debrid_only_episodes(norm)
-                    matches, kept = filter_safe_torrent_deletes(matches, unsafe)
+                    if not _sc.show_in_index(norm):
+                        kept = [dict(m, kept_reason=_SHOW_NOT_INDEXED_REASON) for m in matches]
+                        matches = []
+                    else:
+                        unsafe = _sc.debrid_only_episodes(norm)
+                        matches, kept = filter_safe_torrent_deletes(matches, unsafe)
+                elif media_type == 'movie':
+                    # Movie parity: never offer the only copy of a movie
+                    # that has no local file yet.
+                    if _sc is None:
+                        self._send_json_response(503, json.dumps({
+                            'error': 'Library scanner not initialized — cannot '
+                                     'verify which torrents are safe to delete'
+                        }))
+                        return
+                    problem = _sc.movie_local_copy_problem(norm, year)
+                    if problem:
+                        kept = [dict(m, kept_reason=_movie_kept_reason(problem))
+                                for m in matches]
+                        matches = []
 
                 self._send_json_response(200, json.dumps({
                     'status': 'found',
@@ -2986,71 +3010,94 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 skipped = []
-                if media_type == 'show':
-                    # Re-derive safety server-side — the item list is
-                    # client-supplied and stale by at least one round trip.
-                    # Fail closed on every gap (audit finding #2).
-                    if not title:
-                        self._send_json_response(400, json.dumps({
-                            'error': 'title is required for show deletions'
-                        }))
-                        return
-                    from utils.library import get_scanner, normalize_title
-                    from utils.debrid_client import (
-                        find_torrents_by_title_multi, filter_safe_torrent_deletes,
-                    )
-                    _sc = get_scanner()
-                    if _sc is None:
-                        self._send_json_response(503, json.dumps({
-                            'error': 'Library scanner not initialized — cannot '
-                                     'verify which torrents are safe to delete'
-                        }))
-                        return
-                    year = values.get('year')
-                    if year is not None:
-                        try:
-                            year = int(year)
-                        except (ValueError, TypeError):
-                            year = None
-                    norm = normalize_title(title)
-                    accept_norms = {norm} | _sc.aliases_for(norm)
-                    fresh, fresh_errs = find_torrents_by_title_multi(
-                        accept_norms, target_year=year)
+                # Re-derive safety server-side for shows AND movies — the item
+                # list is client-supplied and stale by at least one round
+                # trip.  Fail closed on every gap (audit finding #2).
+                if not title:
+                    self._send_json_response(400, json.dumps({
+                        'error': f'title is required for {media_type} deletions'
+                    }))
+                    return
+                from utils.library import get_scanner, normalize_title
+                from utils.debrid_client import (
+                    find_torrents_by_title_multi, filter_safe_torrent_deletes,
+                )
+                _sc = get_scanner()
+                if _sc is None:
+                    self._send_json_response(503, json.dumps({
+                        'error': 'Library scanner not initialized — cannot '
+                                 'verify which torrents are safe to delete'
+                    }))
+                    return
+                year = values.get('year')
+                if year is not None:
+                    try:
+                        year = int(year)
+                    except (ValueError, TypeError):
+                        year = None
+                norm = normalize_title(title)
+                accept_norms = {norm} | _sc.aliases_for(norm)
+                fresh, fresh_errs = find_torrents_by_title_multi(
+                    accept_norms, target_year=year)
+                if media_type == 'show' and not _sc.show_in_index(norm):
+                    # Not a show the last scan knows — nothing to vouch for.
+                    deletable = []
+                    kept = [dict(m, kept_reason=_SHOW_NOT_INDEXED_REASON) for m in fresh]
+                elif media_type == 'show':
                     unsafe = _sc.debrid_only_episodes(norm)
                     deletable, kept = filter_safe_torrent_deletes(fresh, unsafe)
-                    allowed = {(m['service'], str(m['id'])) for m in deletable}
-                    kept_by_key = {(m['service'], str(m['id'])): m for m in kept}
-                    verified = []
-                    for it in norm_items:
-                        key = (it['service'], it['id'])
-                        if key in allowed:
-                            verified.append(it)
-                        elif key in kept_by_key:
-                            skipped.append({'id': it['id'], 'service': it['service'],
-                                            'reason': kept_by_key[key]['kept_reason']})
-                        elif it['service'] in fresh_errs:
-                            # A transient provider outage during the fresh
-                            # re-listing must not be conflated with "this id
-                            # doesn't exist" — both refuse the delete (fail
-                            # closed), but the reason should point at the
-                            # outage so a retry is the obvious next step.
-                            skipped.append({'id': it['id'], 'service': it['service'],
-                                            'reason': f'provider {it["service"]} could not '
-                                                      'be queried — refused (fail closed)'})
-                        else:
-                            skipped.append({'id': it['id'], 'service': it['service'],
-                                            'reason': 'not found in a fresh provider '
-                                                      'listing — refused (fail closed)'})
-                    norm_items = verified
-                    if not norm_items:
-                        self._send_json_response(200, json.dumps({
-                            'status': 'skipped', 'deleted': 0, 'skipped': skipped,
-                            'message': 'No torrents deleted — every requested item '
-                                       'is (or may be) the only copy of episodes '
-                                       'with no local file yet.',
-                        }))
-                        return
-
+                else:
+                    problem = _sc.movie_local_copy_problem(norm, year)
+                    if problem is None:
+                        deletable, kept = fresh, []
+                    else:
+                        # A movie is one file: with no real local copy of it,
+                        # every matching torrent may be its only copy.
+                        deletable = []
+                        kept = [dict(m, kept_reason=_movie_kept_reason(problem))
+                                for m in fresh]
+                allowed = {(m['service'], str(m['id'])) for m in deletable}
+                kept_by_key = {(m['service'], str(m['id'])): m for m in kept}
+                verified = []
+                for it in norm_items:
+                    key = (it['service'], it['id'])
+                    if key in allowed:
+                        verified.append(it)
+                    elif key in kept_by_key:
+                        skipped.append({'id': it['id'], 'service': it['service'],
+                                        'reason': kept_by_key[key]['kept_reason']})
+                    elif it['service'] in fresh_errs:
+                        # A transient provider outage during the fresh
+                        # re-listing must not be conflated with "this id
+                        # doesn't exist" — both refuse the delete (fail
+                        # closed), but the reason should point at the
+                        # outage so a retry is the obvious next step.
+                        skipped.append({'id': it['id'], 'service': it['service'],
+                                        'reason': f'provider {it["service"]} could not '
+                                                  'be queried — refused (fail closed)'})
+                    else:
+                        skipped.append({'id': it['id'], 'service': it['service'],
+                                        'reason': 'not found in a fresh provider '
+                                                  'listing — refused (fail closed)'})
+                norm_items = verified
+                if not norm_items:
+                    if fresh_errs and not kept:
+                        message = ('No torrents deleted — ' + ', '.join(sorted(fresh_errs))
+                                   + ' could not be queried; try again once it answers.')
+                    elif not kept:
+                        message = ('No torrents deleted — none of them is in a fresh '
+                                   'listing for this title.')
+                    elif media_type == 'movie':
+                        message = ('No torrents deleted — the cloud copy may be this '
+                                   'movie\'s only copy: ' + kept[0]['kept_reason'] + '.')
+                    else:
+                        message = ('No torrents deleted — every requested item is (or may '
+                                   'be) the only copy of episodes with no local file yet.')
+                    self._send_json_response(200, json.dumps({
+                        'status': 'skipped', 'deleted': 0, 'skipped': skipped,
+                        'message': message,
+                    }))
+                    return
                 deleted, failed = delete_torrents_multi(norm_items)
 
                 if deleted > 0:

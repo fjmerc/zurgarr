@@ -46,6 +46,7 @@ class PartRef:
     rel_path: str      # relative to the section root
     added_at: int
     section: str
+    deleted_at: int = 0   # when Plex marked it unavailable (epoch); 0 when it isn't
 
 
 @dataclass(frozen=True)
@@ -131,7 +132,8 @@ class PlexLibrary:
 
     def _part_ref(self, key, it, media, part):
         return PartRef(str(it['ratingKey']), str(media['id']),
-                       self._rel(part.get('file', '')), int(it.get('addedAt') or 0), key)
+                       self._rel(part.get('file', '')), int(it.get('addedAt') or 0), key,
+                       int(media.get('deletedAt') or part.get('deletedAt') or 0))
 
     def list_parts(self, media_type):
         """Every part in the movie or episode sections, paged."""

@@ -102,8 +102,8 @@ def test_unavailable_parts_marked_at_media_or_part_level():
                           ('GET', '/library/sections/2/all'): page})
     with patch('urllib.request.urlopen', fake):
         parts = plex.unavailable_parts('show')
-    assert parts == [PartRef('11', '2', 'Show (2020)/Season 01/b.mkv', 100, '2'),
-                     PartRef('12', '3', 'Show (2020)/Season 02/c.mkv', 100, '2')]
+    assert parts == [PartRef('11', '2', 'Show (2020)/Season 01/b.mkv', 100, '2', 1700000000),
+                     PartRef('12', '3', 'Show (2020)/Season 02/c.mkv', 100, '2', 1700000000)]
 
 
 def test_unavailable_parts_skips_sections_with_several_folders():

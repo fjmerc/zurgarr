@@ -506,3 +506,14 @@ def test_no_media_rejection_names_no_cause_it_cannot_know():
     assert s == 'Rejected — no usable media files'
     from utils.activity_format import FORMATTER_JS
     assert "disc_rip_rejected: function(){ return 'Rejected — no usable media files'; }" in FORMATTER_JS
+
+
+def test_plex_superseded_removed_counts_versions():
+    ev = _ev('plex_superseded_removed', count=1)
+    assert format_event(ev)['short'] == ('Plex clean-up — removed 1 old version '
+                                         'left behind by an upgrade')
+    ev = _ev('plex_superseded_removed', count=3)
+    assert format_event(ev)['short'] == ('Plex clean-up — removed 3 old versions '
+                                         'left behind by an upgrade')
+    from utils.activity_format import FORMATTER_JS
+    assert 'plex_superseded_removed:' in FORMATTER_JS
