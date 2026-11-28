@@ -268,6 +268,12 @@ KEYBOARD_JS = r"""
     if(e.key==='Escape'){
       var ov=document.querySelector('.kb-overlay.visible');
       if(ov){ov.classList.remove('visible');e.preventDefault();return;}
+      /* An open modal owns Escape: this listener is registered before any
+         modal's own, so acting here would also run the page shortcut behind
+         the modal (the Library detail view closed along with its torrent
+         search), and the preventDefault below stops a native <dialog> from
+         closing at all. */
+      if(document.querySelector('dialog[open],.search-overlay'))return;
       /* If typing in an input, blur it first */
       if(editable&&document.activeElement){document.activeElement.blur();e.preventDefault();return;}
       /* Then try page-specific escape handler */

@@ -118,3 +118,15 @@ def test_prompt_dialog_is_labelled_and_escapes_the_title():
     assert 'role="dialog" aria-modal="true" aria-labelledby="imdb-ask-title"' in dlg
     assert '<label for="imdb-ask-input"' in dlg and 'role="alert"' in dlg
     assert '_modalA11yOpen(overlay, input)' in dlg and '_modalA11yClose()' in dlg
+
+
+def test_global_escape_shortcut_leaves_open_modals_alone():
+    """The site-wide Escape handler runs before any modal's own (it is
+    registered first): it must not run the page shortcut or preventDefault
+    while a modal is open."""
+    from utils import ui_common
+    src = next(v for v in vars(ui_common).values()
+               if isinstance(v, str) and "if(e.key==='Escape'){" in v and 'onKbEscape' in v)
+    esc_block = src[src.index("if(e.key==='Escape'){"):src.index("if(editable)return;")]
+    guard = esc_block.index("if(document.querySelector('dialog[open],.search-overlay'))return;")
+    assert guard < esc_block.index('document.activeElement.blur()') < esc_block.index('window.onKbEscape()')
