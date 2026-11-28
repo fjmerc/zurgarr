@@ -139,7 +139,11 @@ def _flush(force=False):
             directory = os.path.dirname(HEARTBEAT_FILE)
             if directory:
                 os.makedirs(directory, exist_ok=True)
-            with atomic_write(HEARTBEAT_FILE) as f:
+            # fsync=False: a flush every few seconds is ~17k fsyncs a day for a
+            # file that is worthless after a crash (every boot starts it
+            # afresh, and stale_entries() reads a missing/torn file as "no
+            # entries").  The rename alone keeps concurrent readers safe.
+            with atomic_write(HEARTBEAT_FILE, fsync=False) as f:
                 json.dump(snapshot, f)
         except Exception as e:
             logger.debug(f"[heartbeat] flush failed: {type(e).__name__}: {e}")

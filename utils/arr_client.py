@@ -2176,7 +2176,8 @@ class SonarrClient(_ArrClientBase):
         queue = self._get('/api/v3/queue', {'pageSize': 1000})
         if not queue:
             return
-        now = datetime.datetime.utcnow()
+        # naive UTC, to compare with the arr's 'added' (parsed with its Z stripped)
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         for r in queue.get('records', []):
             if (r.get('status') == 'downloadClientUnavailable'
                     and r.get('seriesId') == series_id):
@@ -2686,7 +2687,8 @@ class RadarrClient(_ArrClientBase):
         queue = self._get('/api/v3/queue', {'pageSize': 1000})
         if not queue:
             return
-        now = datetime.datetime.utcnow()
+        # naive UTC, to compare with the arr's 'added' (parsed with its Z stripped)
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         for r in queue.get('records', []):
             if (r.get('status') == 'downloadClientUnavailable'
                     and r.get('movieId') == movie_id):
