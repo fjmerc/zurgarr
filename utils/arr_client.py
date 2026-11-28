@@ -1956,6 +1956,73 @@ class SonarrClient(_ArrClientBase):
                                media_title=media_title)
         return result
 
+    # Above this many missing episodes one SeriesSearch is kinder to Sonarr
+    # and its indexers than one EpisodeSearch naming them all.
+    _MISSING_SEARCH_EPISODE_CAP = 50
+
+    def search_missing_episodes(self, title, tmdb_id=None):
+        """Search for every monitored, aired, missing episode of a series
+        already in Sonarr (the Stuck tab's Retry for a show — the movie
+        counterpart is ``RadarrClient.ensure_and_search``).
+
+        Never adds a series and never changes monitoring: an unmonitored
+        series or episode is the user's choice and is left alone.  Specials
+        (season 0) are skipped, as are episodes that haven't aired.
+
+        Returns a result dict with ``status``: 'sent' (search started),
+        'nothing' (in Sonarr, nothing to search) or 'error'.
+        """
+        try:
+            series = self.find_series_in_library(tmdb_id=tmdb_id, title=title, strict=True)
+        except ArrUnavailable:
+            return {'status': 'error', 'service': 'sonarr', 'message': 'Sonarr did not answer'}
+        if not series:
+            return {'status': 'error', 'service': 'sonarr',
+                    'message': f'{title} is not in Sonarr'}
+        name = series.get('title') or title
+        if not series.get('monitored'):
+            return {'status': 'nothing', 'service': 'sonarr',
+                    'message': f'{name} is unmonitored in Sonarr — not searched'}
+        try:
+            episodes = self.get_episodes(series['id'], strict=True)
+        except ArrUnavailable:
+            return {'status': 'error', 'service': 'sonarr', 'message': 'Sonarr did not answer'}
+        now = datetime.datetime.now(datetime.timezone.utc)
+        wanted = []
+        for ep in episodes:
+            if not ep.get('monitored') or ep.get('hasFile') or not ep.get('seasonNumber'):
+                continue
+            aired = ep.get('airDateUtc')
+            try:
+                aired_dt = datetime.datetime.fromisoformat(str(aired).replace('Z', '+00:00'))
+                if aired_dt.tzinfo is None:
+                    aired_dt = aired_dt.replace(tzinfo=datetime.timezone.utc)
+            except (ValueError, TypeError):
+                continue                      # no air date: not out yet
+            if aired_dt > now or ep.get('id') is None:
+                continue
+            wanted.append(ep['id'])
+        if not wanted:
+            return {'status': 'nothing', 'service': 'sonarr',
+                    'message': f'{name} has no monitored missing episodes in Sonarr'}
+        from utils.history import CAUSE_USER_TRIGGERED_SEARCH
+        if len(wanted) > self._MISSING_SEARCH_EPISODE_CAP:
+            cmd = self._post('/api/v3/command', {'name': 'SeriesSearch', 'seriesId': series['id']})
+            if cmd and _history:
+                _history.log_event('search_triggered', f'Sonarr series {series["id"]}', source='arr',
+                                   detail=f'Sonarr search — {len(wanted)} episodes',
+                                   meta={'arr_service': 'sonarr', 'command_id': cmd.get('id'),
+                                         'episode_count': len(wanted), 'cause': CAUSE_USER_TRIGGERED_SEARCH},
+                                   media_title=name)
+        else:
+            cmd = self.search_episodes(wanted, media_title=name, cause=CAUSE_USER_TRIGGERED_SEARCH)
+        if not cmd:
+            return {'status': 'error', 'service': 'sonarr',
+                    'message': 'Failed to trigger episode search'}
+        return {'status': 'sent', 'service': 'sonarr', 'searched_count': len(wanted),
+                'message': f'Searching for {len(wanted)} missing episode(s) of {name}',
+                'command_id': cmd.get('id')}
+
     def rescan_series(self, series_id, media_title=None, cause=None,
                       prior_event_id=None):
         """Trigger a disk rescan for a series so Sonarr picks up new files.

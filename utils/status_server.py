@@ -2440,7 +2440,12 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                     elif pref == 'prefer-local':
                         prefer_debrid = False
 
-                if service_name == 'sonarr':
+                if service_name == 'sonarr' and values.get('missing') is True:
+                    # The Stuck tab's Retry for a show: no season/episode list,
+                    # search whatever Sonarr still misses of it.
+                    result = client.search_missing_episodes(title, tmdb_id)
+
+                elif service_name == 'sonarr':
                     season = values.get('season')
                     episodes = values.get('episodes', [])
                     if not isinstance(episodes, list):
