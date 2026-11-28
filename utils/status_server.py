@@ -2451,7 +2451,7 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                 if service_name == 'sonarr' and values.get('missing') is True:
                     # The Stuck tab's Retry for a show: no season/episode list,
                     # search whatever Sonarr still misses of it.
-                    result = client.search_missing_episodes(title, tmdb_id)
+                    result = client.search_missing_episodes(title, tmdb_id, prefer_debrid=prefer_debrid)
 
                 elif service_name == 'sonarr':
                     season = values.get('season')

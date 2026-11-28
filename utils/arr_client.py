@@ -1962,7 +1962,7 @@ class SonarrClient(_ArrClientBase):
     # already have a file.
     _MISSING_SEARCH_CHUNK = 50
 
-    def search_missing_episodes(self, title, tmdb_id=None):
+    def search_missing_episodes(self, title, tmdb_id=None, prefer_debrid=None):
         """Search for every monitored, aired, missing episode of a series
         already in Sonarr (the Stuck tab's Retry for a show — the movie
         counterpart is ``RadarrClient.ensure_and_search``).
@@ -1971,6 +1971,12 @@ class SonarrClient(_ArrClientBase):
         series or episode is the user's choice and is left alone.  Specials
         (season 0) are skipped, as are episodes that haven't aired.
 
+        *prefer_debrid* routes the search like ``ensure_and_search`` does
+        (True: blackhole, False: local/usenet, None: tags untouched) — only
+        once there is something to search.  A title Sonarr doesn't list
+        under that exact name still matches when exactly one series has
+        the same normalised name (punctuation, accents, a trailing year).
+
         Returns a result dict with ``status``: 'sent' (search started),
         'nothing' (in Sonarr, nothing to search) or 'error'.
         """
@@ -1978,6 +1984,16 @@ class SonarrClient(_ArrClientBase):
             series = self.find_series_in_library(tmdb_id=tmdb_id, title=title, strict=True)
         except ArrUnavailable:
             return {'status': 'error', 'service': 'sonarr', 'message': 'Sonarr did not answer'}
+        if not series:
+            try:
+                from utils.library import _norm_for_matching, normalize_title
+                want = _norm_for_matching(normalize_title(title))
+                same = [s for s in self.get_all_series(strict=True)
+                        if want and _norm_for_matching(normalize_title(s.get('title') or '')) == want]
+            except ArrUnavailable:
+                return {'status': 'error', 'service': 'sonarr', 'message': 'Sonarr did not answer'}
+            if len(same) == 1:               # two same-named series: don't guess
+                series = same[0]
         if not series:
             return {'status': 'error', 'service': 'sonarr',
                     'message': f'{title} is not in Sonarr'}
@@ -2007,6 +2023,10 @@ class SonarrClient(_ArrClientBase):
         if not wanted:
             return {'status': 'nothing', 'service': 'sonarr',
                     'message': f'{name} has no monitored missing episodes in Sonarr'}
+        if prefer_debrid is True:
+            series = self._ensure_debrid_routing(series) or series
+        elif prefer_debrid is False:
+            series = self._ensure_local_routing(series) or series
         from utils.history import CAUSE_USER_TRIGGERED_SEARCH
         cmd, sent = None, 0
         for i in range(0, len(wanted), self._MISSING_SEARCH_CHUNK):

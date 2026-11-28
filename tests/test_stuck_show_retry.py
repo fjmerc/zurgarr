@@ -92,6 +92,31 @@ class TestSearchMissingEpisodes:
         r = sonarr.search_missing_episodes('Another Show')
         assert r['status'] == 'error' and 'not in Sonarr' in r['message'] and sonarr.posted == []
 
+    @pytest.mark.parametrize('asked', ['The Show (2020)', 'the-show', 'Thé Show!'])
+    def test_a_differently_written_title_still_matches_one_series(self, sonarr, monkeypatch, asked):
+        _library(monkeypatch, sonarr, [SHOW, dict(SHOW, id=8, title='Other')], [_ep(1)])
+        r = sonarr.search_missing_episodes(asked)
+        assert r['status'] == 'sent' and 'The Show' in r['message']
+
+    def test_two_series_with_the_same_normalised_name_are_not_guessed(self, sonarr, monkeypatch):
+        _library(monkeypatch, sonarr, [dict(SHOW, title='The Show!'), dict(SHOW, id=8, title='The-Show')], [_ep(1)])
+        r = sonarr.search_missing_episodes('the show')
+        assert r['status'] == 'error' and sonarr.posted == []
+
+    @pytest.mark.parametrize('pref,called', [(True, 'debrid'), (False, 'local'), (None, None)])
+    def test_routing_preference_is_applied_like_the_season_search(self, sonarr, monkeypatch, pref, called):
+        _library(monkeypatch, sonarr, [SHOW], [_ep(1)])
+        seen = []
+        monkeypatch.setattr(sonarr, '_ensure_debrid_routing', lambda s: seen.append('debrid') or s)
+        monkeypatch.setattr(sonarr, '_ensure_local_routing', lambda s: seen.append('local') or s)
+        assert sonarr.search_missing_episodes('The Show', prefer_debrid=pref)['status'] == 'sent'
+        assert seen == ([called] if called else [])
+
+    def test_routing_is_untouched_when_nothing_is_searched(self, sonarr, monkeypatch):
+        _library(monkeypatch, sonarr, [SHOW], [_ep(1, has_file=True)])
+        monkeypatch.setattr(sonarr, '_ensure_debrid_routing', lambda s: (_ for _ in ()).throw(AssertionError('routed')))
+        assert sonarr.search_missing_episodes('The Show', prefer_debrid=True)['status'] == 'nothing'
+
     @pytest.mark.parametrize('broken', ['series', 'episodes'])
     def test_sonarr_not_answering_is_an_error(self, sonarr, monkeypatch, broken):
         def boom(*a, **k):
@@ -138,7 +163,7 @@ class TestDownloadEndpointMissing:
         calls = []
 
         class Fake:
-            def search_missing_episodes(self, title, tmdb_id=None):
+            def search_missing_episodes(self, title, tmdb_id=None, prefer_debrid=None):
                 calls.append(('missing', title, tmdb_id))
                 return result
 
