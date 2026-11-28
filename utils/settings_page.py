@@ -1081,13 +1081,22 @@ function _settingShown(type, v) {
   if (v === '') return '(empty)';
   return v.length > 80 ? v.slice(0, 77) + '…' : v;
 }
+// Values that can carry a credential without being a secret field: Apprise
+// notification URLs (the token is part of the URL), any URL with a
+// user:password@ part or a key/token query parameter.
+function _settingIsSensitive(f) {
+  if (f.type === 'secret' || f.key === 'NOTIFICATION_URL') return true;
+  const both = String(f.saved || '') + ' ' + String(f.current || '');
+  return /:\/\/[^\/\s@]+@/.test(both) || /[?&](api_?key|token|key|password|secret)=/i.test(both);
+}
 function envChangeRows(fields) {
   return fields.map(f => {
     const row = {key: f.key, label: f.label || f.key};
+    const hidden = _settingIsSensitive(f);
     if (f.clear) {
-      row.from = f.type === 'secret' ? '(set)' : _settingShown(f.type, f.saved);
+      row.from = hidden ? '(set)' : _settingShown(f.type, f.saved);
       row.to = '(default)';
-    } else if (f.type === 'secret') {
+    } else if (hidden) {
       row.from = f.saved ? '(set)' : '(empty)';
       row.to = f.current ? (f.saved ? '(changed, hidden)' : '(set, hidden)') : '(empty)';
     } else {
@@ -1168,6 +1177,10 @@ async function envSave() {
   const tab = document.getElementById('tab-env');
   // Show what is about to change and let the user back out.  Nothing
   // changed (the button was pressed anyway): save as before, no dialog.
+  // Already asking (Ctrl+S or a second click while the dialog is up): a
+  // second dialog would replace the first one's close handler and leave its
+  // caller waiting forever.
+  if (document.querySelector('#env-diff-dialog[open]')) return;
   const pending = describeEnvChanges();
   if (pending.length && !(await confirmEnvChanges(pending))) return;
   clearFieldErrors(tab);

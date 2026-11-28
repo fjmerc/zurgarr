@@ -1956,9 +1956,11 @@ class SonarrClient(_ArrClientBase):
                                media_title=media_title)
         return result
 
-    # Above this many missing episodes one SeriesSearch is kinder to Sonarr
-    # and its indexers than one EpisodeSearch naming them all.
-    _MISSING_SEARCH_EPISODE_CAP = 50
+    # Episodes per EpisodeSearch command.  A long list goes out as several
+    # commands rather than one SeriesSearch: a SeriesSearch names no episodes,
+    # so Sonarr would also search specials and upgrades for episodes that
+    # already have a file.
+    _MISSING_SEARCH_CHUNK = 50
 
     def search_missing_episodes(self, title, tmdb_id=None):
         """Search for every monitored, aired, missing episode of a series
@@ -2006,21 +2008,20 @@ class SonarrClient(_ArrClientBase):
             return {'status': 'nothing', 'service': 'sonarr',
                     'message': f'{name} has no monitored missing episodes in Sonarr'}
         from utils.history import CAUSE_USER_TRIGGERED_SEARCH
-        if len(wanted) > self._MISSING_SEARCH_EPISODE_CAP:
-            cmd = self._post('/api/v3/command', {'name': 'SeriesSearch', 'seriesId': series['id']})
-            if cmd and _history:
-                _history.log_event('search_triggered', f'Sonarr series {series["id"]}', source='arr',
-                                   detail=f'Sonarr search — {len(wanted)} episodes',
-                                   meta={'arr_service': 'sonarr', 'command_id': cmd.get('id'),
-                                         'episode_count': len(wanted), 'cause': CAUSE_USER_TRIGGERED_SEARCH},
-                                   media_title=name)
-        else:
-            cmd = self.search_episodes(wanted, media_title=name, cause=CAUSE_USER_TRIGGERED_SEARCH)
+        cmd, sent = None, 0
+        for i in range(0, len(wanted), self._MISSING_SEARCH_CHUNK):
+            chunk = wanted[i:i + self._MISSING_SEARCH_CHUNK]
+            result = self.search_episodes(chunk, media_title=name, cause=CAUSE_USER_TRIGGERED_SEARCH)
+            if not result:
+                break                     # Sonarr stopped answering: report what went out
+            cmd = cmd or result
+            sent += len(chunk)
         if not cmd:
             return {'status': 'error', 'service': 'sonarr',
                     'message': 'Failed to trigger episode search'}
-        return {'status': 'sent', 'service': 'sonarr', 'searched_count': len(wanted),
-                'message': f'Searching for {len(wanted)} missing episode(s) of {name}',
+        return {'status': 'sent', 'service': 'sonarr', 'searched_count': sent,
+                'message': f'Searching for {sent} of {len(wanted)} missing episode(s) of {name}'
+                           if sent < len(wanted) else f'Searching for {sent} missing episode(s) of {name}',
                 'command_id': cmd.get('id')}
 
     def rescan_series(self, series_id, media_title=None, cause=None,

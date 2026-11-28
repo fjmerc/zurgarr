@@ -56,12 +56,26 @@ class TestSearchMissingEpisodes:
         assert r['status'] == 'sent' and r['searched_count'] == 2 and r['command_id'] == 99
         assert sonarr.posted == [('/api/v3/command', {'name': 'EpisodeSearch', 'episodeIds': [1, 8]})]
 
-    def test_many_missing_episodes_become_one_series_search(self, sonarr, monkeypatch):
-        n = SonarrClient._MISSING_SEARCH_EPISODE_CAP + 1
-        _library(monkeypatch, sonarr, [SHOW], [_ep(i) for i in range(1, n + 1)])
+    def test_many_missing_episodes_go_out_in_chunks_never_as_a_series_search(self, sonarr, monkeypatch):
+        """A SeriesSearch names no episodes, so Sonarr would also search
+        specials and upgrades: a long list is several EpisodeSearch commands."""
+        n = SonarrClient._MISSING_SEARCH_CHUNK * 2 + 1
+        _library(monkeypatch, sonarr, [SHOW], [_ep(i) for i in range(1, n + 1)] + [_ep(900, season=0), _ep(901, has_file=True)])
         r = sonarr.search_missing_episodes('The Show')
         assert r['status'] == 'sent' and r['searched_count'] == n
-        assert sonarr.posted == [('/api/v3/command', {'name': 'SeriesSearch', 'seriesId': 7})]
+        assert [b['name'] for _p, b in sonarr.posted] == ['EpisodeSearch'] * 3
+        ids = [i for _p, b in sonarr.posted for i in b['episodeIds']]
+        assert ids == list(range(1, n + 1))
+        assert max(len(b['episodeIds']) for _p, b in sonarr.posted) == SonarrClient._MISSING_SEARCH_CHUNK
+
+    def test_a_chunk_that_fails_reports_what_went_out(self, sonarr, monkeypatch):
+        n = SonarrClient._MISSING_SEARCH_CHUNK + 5
+        _library(monkeypatch, sonarr, [SHOW], [_ep(i) for i in range(1, n + 1)])
+        answers = iter([{'id': 99}, None])
+        monkeypatch.setattr(sonarr, '_post', lambda *a, **k: next(answers))
+        r = sonarr.search_missing_episodes('The Show')
+        assert r['status'] == 'sent' and r['searched_count'] == SonarrClient._MISSING_SEARCH_CHUNK
+        assert f'of {n} missing' in r['message']
 
     def test_nothing_missing_searches_nothing(self, sonarr, monkeypatch):
         _library(monkeypatch, sonarr, [SHOW], [_ep(1, has_file=True)])
@@ -149,6 +163,22 @@ class TestDownloadEndpointMissing:
         status, body = _post(server, {'title': 'The Show', 'type': 'show', 'missing': True})
         assert status == 400 and body['message'] == 'The Show is not in Sonarr'
 
+    @pytest.mark.parametrize('service', ['overseerr', None])
+    def test_without_sonarr_a_show_retry_is_nothing_not_an_error(self, server, monkeypatch, service):
+        """Overseerr-only (or no service): the Stuck Retry must not end in an
+        error toast about seasons — nothing to search, the next scan retries."""
+        import utils.arr_client as ac
+        client = object() if service else None
+        monkeypatch.setattr(ac, 'get_download_service', lambda media_type: (client, service))
+        status, body = _post(server, {'title': 'The Show', 'type': 'show', 'missing': True})
+        assert status == 200 and body['status'] == 'nothing' and 'Sonarr is not set up' in body['message']
+
+    def test_missing_flag_never_applies_to_a_movie(self, server, monkeypatch):
+        import utils.arr_client as ac
+        monkeypatch.setattr(ac, 'get_download_service', lambda media_type: (None, None))
+        status, body = _post(server, {'title': 'The Film', 'type': 'movie', 'missing': True})
+        assert status == 400 and 'No download service' in body['error']
+
     @pytest.mark.parametrize('missing', [None, False, 'true', 1])
     def test_only_a_real_true_switches_the_mode(self, server, monkeypatch, missing):
         """Without `missing: true` the endpoint still demands season + episodes."""
@@ -167,3 +197,4 @@ def test_stuck_retry_script_searches_shows_too():
     assert "{title:it.title,type:'show',missing:true}" in fn
     assert "{title:it.title,type:'movie'}" in fn
     assert "isMovie&&it.title" not in fn          # the search is no longer movie-only
+    assert "d.status==='nothing'" in fn           # "nothing to search" is not shown as a failure

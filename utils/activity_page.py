@@ -415,7 +415,7 @@ function stuckRetry(it){
   if(!it)return;
   var isMovie=it.media_type!=='show';
   var arr=isMovie?'Radarr':'Sonarr';
-  var extra=it.title?(' and trigger a '+arr+' search now'+(isMovie?'':' for its missing episodes')):' — the next scan will retry';
+  var extra=it.title?(isMovie?' and trigger a Radarr search now':' and ask Sonarr to search for its missing episodes'):' — the next scan will retry';
   showConfirm('Retry '+(it.title||'this item')+'?','Clears the give-up caps and retry memos'+extra+'.').then(function(ok){
     if(!ok)return;
     fetch('/api/stuck/retry',{method:'POST',headers:{'Content-Type':'application/json'},

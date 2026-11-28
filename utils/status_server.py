@@ -2410,6 +2410,14 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
 
                 from utils.arr_client import get_download_service
                 client, service_name = get_download_service(media_type)
+                if values.get('missing') is True and media_type == 'show' and service_name != 'sonarr':
+                    # The Stuck tab's show Retry: only Sonarr can search a
+                    # show's missing episodes.  Not an error — the retry state
+                    # is already cleared and the next scan picks it up.
+                    self._send_json_response(200, json.dumps({
+                        'status': 'nothing', 'service': service_name,
+                        'message': 'Sonarr is not set up, so no search was started; the next scan will retry'}))
+                    return
                 if client is None:
                     self._send_json_response(400, json.dumps({
                         'error': 'No download service configured. Add Sonarr/Radarr or Overseerr in Settings.'

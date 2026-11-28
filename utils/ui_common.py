@@ -272,8 +272,9 @@ KEYBOARD_JS = r"""
          modal's own, so acting here would also run the page shortcut behind
          the modal (the Library detail view closed along with its torrent
          search), and the preventDefault below stops a native <dialog> from
-         closing at all. */
-      if(document.querySelector('dialog[open],.search-overlay'))return;
+         closing at all.  #confirm-delete-btn is the Library's inline delete
+         confirmation, which cancels on Escape itself. */
+      if(document.querySelector('dialog[open],.search-overlay,#confirm-delete-btn'))return;
       /* If typing in an input, blur it first */
       if(editable&&document.activeElement){document.activeElement.blur();e.preventDefault();return;}
       /* Then try page-specific escape handler */
@@ -435,6 +436,10 @@ function showConfirm(title,msg,opts){
     var handler=function(){dlg.close('ok');};
     okBtn.onclick=handler;
     dlg.onclose=function(){okBtn.onclick=null;resolve(dlg.returnValue==='ok');};
+    /* A close by Escape leaves returnValue as it was: without this reset an
+       earlier confirm's 'ok' would make Escape on a later dialog count as
+       a yes (e.g. on a delete). */
+    dlg.returnValue='';
     dlg.showModal();
   });
 }

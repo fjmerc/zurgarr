@@ -4746,14 +4746,27 @@ function openSearchFromBtn(btn) {
   var open = function(id) {
     openSearchModal(id, mediaType, season ? parseInt(season, 10) : null, episode ? parseInt(episode, 10) : null, label, mediaTitle, mediaYear);
   };
+  _searchManualBtn = null;
   if (imdbId) { open(imdbId); return; }
   var key = _manualImdbKey(mediaType, mediaTitle, yearAttr);
-  if (_manualImdb[key]) { open(_manualImdb[key]); return; }
+  // The search modal offers "Change IMDb ID" for an id the user typed (a
+  // well-formed but wrong id would otherwise stick until a reload).
+  if (_manualImdb[key]) { _searchManualBtn = btn; open(_manualImdb[key]); return; }
   askImdbId(mediaTitle || label).then(function(id) {
     if (!id) return;
     _manualImdb[key] = id;
+    _searchManualBtn = btn;
     open(id);
   });
+}
+var _searchManualBtn = null;
+function changeManualImdb() {
+  var btn = _searchManualBtn;
+  if (!btn) return;
+  delete _manualImdb[_manualImdbKey(btn.getAttribute('data-mtype') || 'movie',
+    btn.getAttribute('data-media-title') || '', btn.getAttribute('data-year'))];
+  closeSearchModal();
+  openSearchFromBtn(btn);
 }
 
 // Small dialog asking for an IMDb id; resolves with 'tt…' or '' (cancelled).
@@ -4822,6 +4835,7 @@ function openSearchModal(imdbId, mediaType, season, episode, displayTitle, media
 
   var html = '<div class="search-dialog" role="dialog" aria-modal="true" aria-labelledby="search-dialog-title">';
   html += '<div class="search-dialog-hdr"><h3 id="search-dialog-title">Search: ' + esc(headerTitle) + '</h3>';
+  if (_searchManualBtn) html += '<button class="btn btn-ghost btn-sm" style="margin-left:auto;margin-right:8px" onclick="changeManualImdb()" title="Searching with the IMDb ID you entered (' + escAttr(imdbId) + ')">Change IMDb ID</button>';
   html += '<button class="search-dialog-close" onclick="closeSearchModal()" title="Close">&times;</button></div>';
   html += '<div class="search-dialog-body" id="search-body">';
   html += '<div style="text-align:center;padding:24px 0;color:var(--text3)"><span class="spinner" style="display:inline-block;width:16px;height:16px;border:2px solid var(--border);border-top-color:var(--blue);border-radius:50%;animation:spin .6s linear infinite;vertical-align:middle;margin-right:8px"></span>Searching indexers\u2026</div>';
@@ -4887,6 +4901,7 @@ function closeSearchModal() {
   document.body.style.overflow = '';
   document.removeEventListener('keydown', _searchModalKeyHandler);
   _modalA11yClose();
+  _searchManualBtn = null;
   // Clear add-context so a future addSearchResult call (e.g. from a
   // future code path that reuses the helper) can't mis-tag an unrelated
   // event with stale show/episode context.

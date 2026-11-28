@@ -83,3 +83,37 @@ def test_dialog_never_parses_values_as_html():
     # the only innerHTML is the static skeleton
     assert dlg.count('innerHTML') == 1 and 'rows' not in dlg[dlg.index('innerHTML'):dlg.index('document.body.appendChild(dlg)')]
     assert "aria-labelledby', 'env-diff-title'" in dlg and 'dlg.showModal()' in dlg
+
+
+@node
+@pytest.mark.parametrize('key,ftype,value', [
+    ('NOTIFICATION_URL', 'string', 'discord://123456/abcdef-token-value'),
+    ('TORRENTIO_URL', 'url', 'https://user:hunter2-token-value@torrentio.example/'),
+    ('SOME_URL', 'url', 'https://example.org/feed?apikey=abc-token-value'),
+])
+def test_values_that_carry_credentials_are_hidden_too(key, ftype, value):
+    rows = _rows([{'key': key, 'label': key, 'type': ftype, 'current': value, 'saved': '', 'clear': False},
+                  {'key': key, 'label': key, 'type': ftype, 'current': 'x', 'saved': value, 'clear': True}])
+    assert 'token-value' not in json.dumps(rows)
+    assert rows[0]['to'] == '(set, hidden)' and (rows[1]['from'], rows[1]['to']) == ('(set)', '(default)')
+
+
+@node
+def test_an_ordinary_url_is_shown():
+    rows = _rows([{'key': 'PLEX_ADDRESS', 'label': 'Plex', 'type': 'url', 'current': 'http://plex:32400', 'saved': 'http://old:32400', 'clear': False}])
+    assert (rows[0]['from'], rows[0]['to']) == ('http://old:32400', 'http://plex:32400')
+
+
+def test_save_ignores_a_second_call_while_the_dialog_is_open():
+    fn = _between('async function envSave() {', 'function envReset()')
+    guard = fn.index("if (document.querySelector('#env-diff-dialog[open]')) return;")
+    assert guard < fn.index('const pending = describeEnvChanges();')
+
+
+def test_shared_confirm_dialog_resets_its_answer_before_opening():
+    """A close by Escape keeps the dialog's previous returnValue: without the
+    reset, Escape after an earlier confirm would count as a yes."""
+    from utils import ui_common
+    src = next(v for v in vars(ui_common).values() if isinstance(v, str) and 'function showConfirm(' in v)
+    fn = src[src.index('function showConfirm('):]
+    assert fn.index("dlg.returnValue='';") < fn.index('dlg.showModal();')

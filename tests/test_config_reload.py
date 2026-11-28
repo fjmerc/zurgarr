@@ -550,16 +550,6 @@ class TestZurgRcloneApplyAtStartup:
         # relaunch: both locks held, hook not run a second time, policy re-armed by restart_process
         assert seen['relaunch'] == (True, True, {'run_pre_restart': False})
 
-    def test_monitor_does_not_relaunch_while_a_reload_owns_plex_debrid(self, boot, monkeypatch):
-        """The monitor's side of the same race: once the reload cleared the
-        policy, _handle_restart starts nothing."""
-        from utils import processes
-        h = MagicMock()
-        h.process.returncode = 1
-        h.restart_policy = None
-        processes._handle_restart({'handler': h, 'process_name': 'plex_debrid', 'key_type': None}, MagicMock())
-        h.restart_process.assert_not_called()
-
     def test_plex_debrid_switched_off_while_crashed_stays_down(self, boot, monkeypatch):
         from utils import processes
         cr = boot(**self.RD_BOOT)

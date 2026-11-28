@@ -69,6 +69,12 @@ def _flow(answer, steps):
     return json.loads(_run(HARNESS % (json.dumps(answer), src, steps)))
 
 
+def test_a_typed_id_can_be_changed_from_the_search_modal():
+    assert "onclick=\"changeManualImdb()\"" in HTML
+    fn = _between('function changeManualImdb() {', '// Small dialog asking for an IMDb id')
+    assert 'delete _manualImdb[' in fn and 'closeSearchModal();' in fn and 'openSearchFromBtn(btn);' in fn
+
+
 SHOW = "{'data-imdb': '', 'data-mtype': 'series', 'data-media-title': 'The Show', 'data-year': '2020', 'data-label': 'The Show'}"
 EP = "{'data-imdb': '', 'data-mtype': 'series', 'data-media-title': 'The Show', 'data-year': '2020', 'data-season': '0', 'data-episode': '3'}"
 
@@ -128,5 +134,5 @@ def test_global_escape_shortcut_leaves_open_modals_alone():
     src = next(v for v in vars(ui_common).values()
                if isinstance(v, str) and "if(e.key==='Escape'){" in v and 'onKbEscape' in v)
     esc_block = src[src.index("if(e.key==='Escape'){"):src.index("if(editable)return;")]
-    guard = esc_block.index("if(document.querySelector('dialog[open],.search-overlay'))return;")
+    guard = esc_block.index("if(document.querySelector('dialog[open],.search-overlay,#confirm-delete-btn'))return;")
     assert guard < esc_block.index('document.activeElement.blur()') < esc_block.index('window.onKbEscape()')
