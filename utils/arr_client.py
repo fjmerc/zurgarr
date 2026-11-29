@@ -1956,6 +1956,94 @@ class SonarrClient(_ArrClientBase):
                                media_title=media_title)
         return result
 
+    # Episodes per EpisodeSearch command.  A long list goes out as several
+    # commands rather than one SeriesSearch: a SeriesSearch names no episodes,
+    # so Sonarr would also search specials and upgrades for episodes that
+    # already have a file.
+    _MISSING_SEARCH_CHUNK = 50
+
+    def search_missing_episodes(self, title, tmdb_id=None, prefer_debrid=None):
+        """Search for every monitored, aired, missing episode of a series
+        already in Sonarr (the Stuck tab's Retry for a show — the movie
+        counterpart is ``RadarrClient.ensure_and_search``).
+
+        Never adds a series and never changes monitoring: an unmonitored
+        series or episode is the user's choice and is left alone.  Specials
+        (season 0) are skipped, as are episodes that haven't aired.
+
+        *prefer_debrid* routes the search like ``ensure_and_search`` does
+        (True: blackhole, False: local/usenet, None: tags untouched) — only
+        once there is something to search.  A title Sonarr doesn't list
+        under that exact name still matches when exactly one series has
+        the same normalised name (punctuation, accents, a trailing year).
+
+        Returns a result dict with ``status``: 'sent' (search started),
+        'nothing' (in Sonarr, nothing to search) or 'error'.
+        """
+        try:
+            series = self.find_series_in_library(tmdb_id=tmdb_id, title=title, strict=True)
+        except ArrUnavailable:
+            return {'status': 'error', 'service': 'sonarr', 'message': 'Sonarr did not answer'}
+        if not series:
+            try:
+                from utils.library import _norm_for_matching, normalize_title
+                want = _norm_for_matching(normalize_title(title))
+                same = [s for s in self.get_all_series(strict=True)
+                        if want and _norm_for_matching(normalize_title(s.get('title') or '')) == want]
+            except ArrUnavailable:
+                return {'status': 'error', 'service': 'sonarr', 'message': 'Sonarr did not answer'}
+            if len(same) == 1:               # two same-named series: don't guess
+                series = same[0]
+        if not series:
+            return {'status': 'error', 'service': 'sonarr',
+                    'message': f'{title} is not in Sonarr'}
+        name = series.get('title') or title
+        if not series.get('monitored'):
+            return {'status': 'nothing', 'service': 'sonarr',
+                    'message': f'{name} is unmonitored in Sonarr — not searched'}
+        try:
+            episodes = self.get_episodes(series['id'], strict=True)
+        except ArrUnavailable:
+            return {'status': 'error', 'service': 'sonarr', 'message': 'Sonarr did not answer'}
+        now = datetime.datetime.now(datetime.timezone.utc)
+        wanted = []
+        for ep in episodes:
+            if not ep.get('monitored') or ep.get('hasFile') or not ep.get('seasonNumber'):
+                continue
+            aired = ep.get('airDateUtc')
+            try:
+                aired_dt = datetime.datetime.fromisoformat(str(aired).replace('Z', '+00:00'))
+                if aired_dt.tzinfo is None:
+                    aired_dt = aired_dt.replace(tzinfo=datetime.timezone.utc)
+            except (ValueError, TypeError):
+                continue                      # no air date: not out yet
+            if aired_dt > now or ep.get('id') is None:
+                continue
+            wanted.append(ep['id'])
+        if not wanted:
+            return {'status': 'nothing', 'service': 'sonarr',
+                    'message': f'{name} has no monitored missing episodes in Sonarr'}
+        if prefer_debrid is True:
+            series = self._ensure_debrid_routing(series) or series
+        elif prefer_debrid is False:
+            series = self._ensure_local_routing(series) or series
+        from utils.history import CAUSE_USER_TRIGGERED_SEARCH
+        cmd, sent = None, 0
+        for i in range(0, len(wanted), self._MISSING_SEARCH_CHUNK):
+            chunk = wanted[i:i + self._MISSING_SEARCH_CHUNK]
+            result = self.search_episodes(chunk, media_title=name, cause=CAUSE_USER_TRIGGERED_SEARCH)
+            if not result:
+                break                     # Sonarr stopped answering: report what went out
+            cmd = cmd or result
+            sent += len(chunk)
+        if not cmd:
+            return {'status': 'error', 'service': 'sonarr',
+                    'message': 'Failed to trigger episode search'}
+        return {'status': 'sent', 'service': 'sonarr', 'searched_count': sent,
+                'message': f'Searching for {sent} of {len(wanted)} missing episode(s) of {name}'
+                           if sent < len(wanted) else f'Searching for {sent} missing episode(s) of {name}',
+                'command_id': cmd.get('id')}
+
     def rescan_series(self, series_id, media_title=None, cause=None,
                       prior_event_id=None):
         """Trigger a disk rescan for a series so Sonarr picks up new files.
@@ -2176,7 +2264,8 @@ class SonarrClient(_ArrClientBase):
         queue = self._get('/api/v3/queue', {'pageSize': 1000})
         if not queue:
             return
-        now = datetime.datetime.utcnow()
+        # naive UTC, to compare with the arr's 'added' (parsed with its Z stripped)
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         for r in queue.get('records', []):
             if (r.get('status') == 'downloadClientUnavailable'
                     and r.get('seriesId') == series_id):
@@ -2686,7 +2775,8 @@ class RadarrClient(_ArrClientBase):
         queue = self._get('/api/v3/queue', {'pageSize': 1000})
         if not queue:
             return
-        now = datetime.datetime.utcnow()
+        # naive UTC, to compare with the arr's 'added' (parsed with its Z stripped)
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         for r in queue.get('records', []):
             if (r.get('status') == 'downloadClientUnavailable'
                     and r.get('movieId') == movie_id):

@@ -414,18 +414,25 @@ function stuckUndismiss(it){
 function stuckRetry(it){
   if(!it)return;
   var isMovie=it.media_type!=='show';
-  var extra=(isMovie&&it.title)?' and trigger a Radarr search now':' — the next scan will retry';
+  var arr=isMovie?'Radarr':'Sonarr';
+  var extra=it.title?(isMovie?' and trigger a Radarr search now':' and ask Sonarr to search for its missing episodes'):' — the next scan will retry';
   showConfirm('Retry '+(it.title||'this item')+'?','Clears the give-up caps and retry memos'+extra+'.').then(function(ok){
     if(!ok)return;
     fetch('/api/stuck/retry',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({key:it.key,title:it.title||'',imdb_id:it.imdb_id||''})
     }).then(function(r){
       if(!r.ok)throw 0;
-      if(isMovie&&it.title){
+      if(it.title){
+        var body=isMovie?{title:it.title,type:'movie'}:{title:it.title,type:'show',missing:true};
         return fetch('/api/library/download',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({title:it.title,type:'movie'})
+          body:JSON.stringify(body)
         }).then(function(r2){
-          showToast(r2.ok?'Retry state cleared — Radarr search triggered':'Retry state cleared — search failed, next scan will retry',r2.ok?'success':'warning');
+          return r2.json().catch(function(){return {}}).then(function(d){
+            var why=d.message||d.error||'';
+            if(r2.ok&&d.status==='nothing')showToast('Retry state cleared — '+(why||'nothing to search'),'success');
+            else if(r2.ok)showToast('Retry state cleared — '+arr+' search triggered','success');
+            else showToast('Retry state cleared — search not started'+(why?' ('+why+')':'')+', next scan will retry','warning');
+          });
         });
       }
       showToast('Retry state cleared — next scan will retry','success');

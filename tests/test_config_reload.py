@@ -524,6 +524,45 @@ class TestZurgRcloneApplyAtStartup:
         from utils.processes import RestartPolicy
         assert isinstance(h.restart_policy, RestartPolicy)
 
+    def test_crashed_plex_debrid_is_taken_from_the_monitor_before_the_relaunch(self, boot, monkeypatch):
+        """A plex_debrid that crashed before the reload is not stopped, so its
+        restart policy used to stay armed while the reload relaunched it: the
+        process monitor could spawn a second one.  The reload now clears the
+        policy under the registry lock first (the monitor checks it under
+        that lock before spawning) and relaunches under the same lock."""
+        from utils import processes
+        cr = boot(**self.RD_BOOT)
+        monkeypatch.setenv('PD_ENABLED', 'true')
+        h = MagicMock()
+        h.process.poll.return_value = 1                          # crashed earlier
+        h.restart_policy = processes.RestartPolicy()             # still armed
+        seen = {}
+        h.run_pre_restart.side_effect = lambda: seen.update(
+            hook=(h.restart_policy, processes._registry_lock.locked()))
+        h.restart_process.side_effect = lambda **k: seen.update(
+            relaunch=(processes.lifecycle_lock._is_owned(), processes._registry_lock.locked(), k))
+        monkeypatch.setattr(processes, '_process_registry',
+                            [{'process_name': 'plex_debrid', 'key_type': None, 'handler': h}])
+        self._reload(cr, monkeypatch, {'PLEX_USER'})
+        h.stop_process.assert_not_called()                       # nothing to stop
+        # the slow hook runs outside the registry lock, with the monitor already held off
+        assert seen['hook'] == (None, False)
+        # relaunch: both locks held, hook not run a second time, policy re-armed by restart_process
+        assert seen['relaunch'] == (True, True, {'run_pre_restart': False})
+
+    def test_plex_debrid_switched_off_while_crashed_stays_down(self, boot, monkeypatch):
+        from utils import processes
+        cr = boot(**self.RD_BOOT)
+        h = MagicMock()
+        h.process.poll.return_value = 1
+        h.restart_policy = processes.RestartPolicy()
+        monkeypatch.setattr(processes, '_process_registry',
+                            [{'process_name': 'plex_debrid', 'key_type': None, 'handler': h}])
+        monkeypatch.setenv('PD_ENABLED', 'false')
+        self._reload(cr, monkeypatch, {'PD_ENABLED'})
+        h.restart_process.assert_not_called()
+        assert h.restart_policy is None                          # the monitor leaves it down
+
     def test_reload_logs_and_shows_the_restart_note(self, boot, monkeypatch):
         cr = boot(**self.RD_BOOT)
         monkeypatch.setenv('ZURG_LOG_LEVEL', 'DEBUG')

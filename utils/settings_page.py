@@ -108,6 +108,15 @@ textarea{min-height:120px;resize:vertical;font-family:monospace;font-size:.8em;l
 .check-item.checked{border-color:var(--green);background:#3fb9500d}
 
 /* Password field with toggle */
+#env-diff-dialog{max-width:min(560px,calc(100vw - 32px));width:100%}
+#env-diff-list{list-style:none;margin:0 0 20px;padding:0;max-height:min(50vh,420px);overflow-y:auto}
+#env-diff-list li{padding:8px 0;border-bottom:1px solid var(--border2)}
+#env-diff-list li:last-child{border-bottom:none}
+.env-diff-name{font-size:.9em;color:var(--text)}
+.env-diff-key{margin-left:8px;font-family:monospace;font-size:.8em;color:var(--text3)}
+.env-diff-val{margin-top:3px;font-size:.85em;overflow-wrap:anywhere}
+.env-diff-from{color:var(--text2);text-decoration:line-through}
+.env-diff-to{color:var(--text);font-weight:600}
 .secret-wrap{display:flex;gap:6px;flex-wrap:wrap}
 .secret-wrap input{flex:1;min-width:200px}
 .secret-wrap .btn.copied{color:var(--green);border-color:var(--green)}
@@ -1059,8 +1068,121 @@ async function envValidate() {
   finally { setButtonLoading('btn-env-validate', false, 'Validate'); }
 }
 
+// -----------------------------------------------------------------------
+// What Save & Apply is about to change — shown for confirmation first
+// -----------------------------------------------------------------------
+// One display row per changed field.  Pure (no DOM) so it can be tested:
+// fields = [{key, label, type, current, saved, clear}], with the same
+// current/saved normalisation getEnvChangedFields() uses.  A secret's
+// value is never put in a row — only whether it is set, changed or cleared.
+function _settingShown(type, v) {
+  v = String(v == null ? '' : v);
+  if (type === 'boolean') return v.toLowerCase() === 'true' ? 'on' : 'off';
+  if (v === '') return '(empty)';
+  return v.length > 80 ? v.slice(0, 77) + '…' : v;
+}
+// Values that can carry a credential without being a secret field: Apprise
+// notification URLs (the token is part of the URL), any URL with a
+// user:password@ part or a key/token query parameter.
+function _settingIsSensitive(f) {
+  if (f.type === 'secret' || f.key === 'NOTIFICATION_URL') return true;
+  const both = String(f.saved || '') + ' ' + String(f.current || '');
+  return /:\/\/[^\/\s@]+@/.test(both) || /[?&](api_?key|token|key|password|secret)=/i.test(both);
+}
+function envChangeRows(fields) {
+  return fields.map(f => {
+    const row = {key: f.key, label: f.label || f.key};
+    const hidden = _settingIsSensitive(f);
+    if (f.clear) {
+      row.from = hidden ? '(set)' : _settingShown(f.type, f.saved);
+      row.to = '(default)';
+    } else if (hidden) {
+      row.from = f.saved ? '(set)' : '(empty)';
+      row.to = f.current ? (f.saved ? '(changed, hidden)' : '(set, hidden)') : '(empty)';
+    } else {
+      row.from = _settingShown(f.type, f.saved);
+      row.to = _settingShown(f.type, f.current);
+    }
+    return row;
+  });
+}
+function describeEnvChanges() {
+  const changed = getEnvChangedFields();
+  const fields = [];
+  document.querySelectorAll('#tab-env [data-key]').forEach(el => {
+    const key = el.dataset.key;
+    if (!changed.has(key) || fields.some(f => f.key === key)) return;
+    const labelEl = document.querySelector('#row-' + CSS.escape(key) + ' .label-text');
+    fields.push({
+      key: key, label: labelEl ? labelEl.textContent : key, type: el.dataset.type || 'string',
+      current: el.dataset.type === 'boolean' ? (el.checked ? 'true' : 'false') : el.value,
+      saved: envValues[key] !== undefined ? String(envValues[key]) : '',
+      clear: el.dataset.clear === '1',
+    });
+  });
+  return envChangeRows(fields);
+}
+// Resolves true to save, false to go back.  Built with DOM nodes and
+// textContent only: setting values are never parsed as HTML.
+function confirmEnvChanges(rows) {
+  return new Promise(resolve => {
+    let dlg = document.getElementById('env-diff-dialog');
+    if (!dlg) {
+      dlg = document.createElement('dialog');
+      dlg.id = 'env-diff-dialog';
+      dlg.setAttribute('aria-labelledby', 'env-diff-title');
+      dlg.innerHTML = '<h3 id="env-diff-title"></h3><ul id="env-diff-list"></ul><div class="dlg-actions">'
+        + '<button type="button" class="dlg-btn dlg-cancel" id="env-diff-cancel">Go back</button>'
+        + '<button type="button" class="dlg-btn dlg-confirm" id="env-diff-ok">Save &amp; Apply</button></div>';
+      document.body.appendChild(dlg);
+    }
+    document.getElementById('env-diff-title').textContent =
+      'Save ' + rows.length + ' change' + (rows.length === 1 ? '' : 's') + '?';
+    const list = document.getElementById('env-diff-list');
+    list.textContent = '';
+    rows.forEach(r => {
+      const li = document.createElement('li');
+      const name = document.createElement('div');
+      name.className = 'env-diff-name';
+      name.textContent = r.label;
+      const key = document.createElement('span');
+      key.className = 'env-diff-key';
+      key.textContent = r.key;
+      name.appendChild(key);
+      const val = document.createElement('div');
+      val.className = 'env-diff-val';
+      const from = document.createElement('span');
+      from.className = 'env-diff-from';
+      from.textContent = r.from;
+      const arrow = document.createElement('span');
+      arrow.className = 'env-diff-arrow';
+      arrow.textContent = ' → ';
+      arrow.setAttribute('aria-label', ' changes to ');
+      const to = document.createElement('span');
+      to.className = 'env-diff-to';
+      to.textContent = r.to;
+      val.append(from, arrow, to);
+      li.append(name, val);
+      list.appendChild(li);
+    });
+    document.getElementById('env-diff-ok').onclick = () => dlg.close('ok');
+    document.getElementById('env-diff-cancel').onclick = () => dlg.close('cancel');
+    dlg.onclose = () => resolve(dlg.returnValue === 'ok');
+    dlg.returnValue = '';
+    dlg.showModal();
+  });
+}
+
 async function envSave() {
   const tab = document.getElementById('tab-env');
+  // Show what is about to change and let the user back out.  Nothing
+  // changed (the button was pressed anyway): save as before, no dialog.
+  // Already asking (Ctrl+S or a second click while the dialog is up): a
+  // second dialog would replace the first one's close handler and leave its
+  // caller waiting forever.
+  if (document.querySelector('#env-diff-dialog[open]')) return;
+  const pending = describeEnvChanges();
+  if (pending.length && !(await confirmEnvChanges(pending))) return;
   clearFieldErrors(tab);
   hideBanner();
   setButtonLoading('btn-env-save', true, 'Saving...');

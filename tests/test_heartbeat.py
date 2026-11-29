@@ -124,6 +124,18 @@ class TestRegistry:
         # hold the register-time snapshot (throttled)
         assert _read_snapshot() == first
 
+    def test_flush_never_fsyncs(self, monkeypatch):
+        """A flush every few seconds must not fsync (file and directory):
+        the snapshot is worthless after a crash and is rebuilt on boot."""
+        import os
+        calls = []
+        monkeypatch.setattr(os, 'fsync', lambda fd: calls.append(fd))
+        heartbeat.register('worker', 300)
+        heartbeat.beat('worker')
+        heartbeat.unregister('worker')
+        assert calls == []
+        assert _read_snapshot() == {}
+
     def test_flush_failure_does_not_raise(self, monkeypatch):
         def boom(*a, **k):
             raise OSError('disk gone')

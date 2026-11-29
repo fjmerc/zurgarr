@@ -3666,3 +3666,34 @@ class TestLanguageReaders:
         client._get = lambda path, **k: answers.pop(0)
         assert client.get_custom_formats() is None
         assert client.get_custom_formats() == [{'id': 1}]
+
+
+class TestClearUnavailableQueueItems:
+    """`_clear_unavailable_queue_items` compares the arr's naive-UTC `added`
+    with "now": the clock read must be UTC (not local time) and must not use
+    the deprecated ``datetime.utcnow``."""
+
+    @staticmethod
+    def _added(seconds_ago):
+        import datetime as _dt
+        t = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=seconds_ago)
+        return t.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    @pytest.mark.parametrize('kind', ['sonarr', 'radarr'])
+    def test_fresh_item_kept_old_item_removed(self, kind, sonarr, radarr, monkeypatch):
+        import warnings
+        client = sonarr if kind == 'sonarr' else radarr
+        key = 'seriesId' if kind == 'sonarr' else 'movieId'
+        records = [
+            {'id': 1, 'status': 'downloadClientUnavailable', key: 7, 'added': self._added(30), 'title': 'fresh'},
+            {'id': 2, 'status': 'downloadClientUnavailable', key: 7, 'added': self._added(600), 'title': 'old'},
+            {'id': 3, 'status': 'downloadClientUnavailable', key: 8, 'added': self._added(600), 'title': 'other title'},
+            {'id': 4, 'status': 'downloading', key: 7, 'added': self._added(600), 'title': 'healthy'},
+        ]
+        deleted = []
+        monkeypatch.setattr(client, '_get', lambda *a, **k: {'records': records})
+        monkeypatch.setattr(client, '_delete', lambda path, params=None: deleted.append(path) or {})
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', DeprecationWarning)
+            client._clear_unavailable_queue_items(7)
+        assert deleted == ['/api/v3/queue/2']

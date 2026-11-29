@@ -2937,8 +2937,8 @@ function _renderMovieDetail(movie, meta) {
   if (_downloadServices.movie === 'radarr') {
     movieActionBtns.push('<button class="btn btn-ghost btn-sm btn-danger" title="Delete from Radarr" onclick="event.stopPropagation();deleteItem(\'movie\')">&#128465; Delete</button>');
   }
-  if (_searchEnabled && movie.imdb_id) {
-    movieActionBtns.push('<button class="btn btn-ghost btn-sm" data-imdb="' + escAttr(movie.imdb_id) + '" data-mtype="movie" data-label="' + escAttr(movie.title) + '" data-media-title="' + escAttr(movie.title) + '" data-year="' + escAttr(String(movie.year || '')) + '" onclick="openSearchFromBtn(this)">&#128269; Search Torrents</button>');
+  if (_searchEnabled) {
+    movieActionBtns.push('<button class="btn btn-ghost btn-sm"' + _imdbHint(movie) + ' data-imdb="' + escAttr(movie.imdb_id || '') + '" data-mtype="movie" data-label="' + escAttr(movie.title) + '" data-media-title="' + escAttr(movie.title) + '" data-year="' + escAttr(String(movie.year || '')) + '" onclick="openSearchFromBtn(this)">&#128269; Search Torrents</button>');
   }
   if (movieActionBtns.length) {
     html += '<div class="detail-action-row">' + movieActionBtns.join('') + '</div>';
@@ -3177,8 +3177,8 @@ function _renderSeasonEpisodes(season, si) {
       var blTitle = epFolder ? 'Block this release (' + epFolder + ')' : 'Block this release';
       html += '<button class="btn btn-ghost btn-icon" title="' + escAttr(blTitle) + '" aria-label="Block ' + epLabel + '" data-folder="' + escAttr(epFolder) + '" onclick="event.stopPropagation();_blockFromBtn(this)">&#128683;</button>';
     }
-    if (_searchEnabled && _detailItem && _detailItem.imdb_id) {
-      html += ' <button class="btn btn-ghost btn-sm" title="Search torrents for ' + escAttr(epLabel) + '" data-imdb="' + escAttr(_detailItem.imdb_id) + '" data-mtype="series" data-season="' + season.number + '" data-episode="' + ep.number + '" data-label="' + escAttr(_detailItem.title + ' ' + epLabel) + '" data-media-title="' + escAttr(_detailItem.title) + '" data-year="' + escAttr(String(_detailItem.year || '')) + '" onclick="event.stopPropagation();openSearchFromBtn(this)">&#128269;</button>';
+    if (_searchEnabled && _detailItem) {
+      html += ' <button class="btn btn-ghost btn-sm" title="Search torrents for ' + escAttr(epLabel) + '" data-imdb="' + escAttr(_detailItem.imdb_id || '') + '" data-mtype="series" data-season="' + season.number + '" data-episode="' + ep.number + '" data-label="' + escAttr(_detailItem.title + ' ' + epLabel) + '" data-media-title="' + escAttr(_detailItem.title) + '" data-year="' + escAttr(String(_detailItem.year || '')) + '" onclick="event.stopPropagation();openSearchFromBtn(this)">&#128269;</button>';
     }
     html += '</td>';
     html += '</tr>';
@@ -3305,8 +3305,8 @@ function _renderShowDetail(show, meta) {
   if (_downloadServices.show === 'sonarr') {
     showActionBtns.push('<button class="btn btn-ghost btn-sm btn-danger" title="Delete from Sonarr" onclick="event.stopPropagation();deleteItem(\'show\')">&#128465; Delete</button>');
   }
-  if (_searchEnabled && show.imdb_id) {
-    showActionBtns.push('<button class="btn btn-ghost btn-sm" data-imdb="' + escAttr(show.imdb_id) + '" data-mtype="series" data-label="' + escAttr(show.title) + '" data-media-title="' + escAttr(show.title) + '" data-year="' + escAttr(String(show.year || '')) + '" onclick="openSearchFromBtn(this)">&#128269; Search Torrents</button>');
+  if (_searchEnabled) {
+    showActionBtns.push('<button class="btn btn-ghost btn-sm"' + _imdbHint(show) + ' data-imdb="' + escAttr(show.imdb_id || '') + '" data-mtype="series" data-label="' + escAttr(show.title) + '" data-media-title="' + escAttr(show.title) + '" data-year="' + escAttr(String(show.year || '')) + '" onclick="openSearchFromBtn(this)">&#128269; Search Torrents</button>');
   }
   if (showActionBtns.length) {
     html += '<div class="detail-action-row">' + showActionBtns.join('') + '</div>';
@@ -4718,6 +4718,22 @@ var _searchMediaTitle = '';
 var _searchEpisodeTag = '';
 var _SVC_ABBR = {realdebrid: 'RD', alldebrid: 'AD', torbox: 'TB'};
 
+// Titles the library couldn't match to an IMDb id (no TMDB match yet, or a
+// wrong one) still get the search buttons: the first click asks for the id
+// and it is remembered for that title until the page is reloaded, so the
+// per-episode buttons don't ask again.  Nothing is stored server-side.
+var _manualImdb = {};
+function _manualImdbKey(mediaType, mediaTitle, yearAttr) {
+  return mediaType + '|' + String(mediaTitle || '').toLowerCase() + '|' + (yearAttr || '');
+}
+function _imdbHint(item) {
+  return item && item.imdb_id ? '' : ' title="No IMDb match for this title yet — you will be asked for its IMDb ID"';
+}
+// 'tt1234567', or anything containing one (a pasted imdb.com link); '' if none.
+function _parseImdbId(text) {
+  var m = /(?:^|[^a-z0-9])(tt\d{7,8})(?!\d)/i.exec(' ' + String(text || '').trim());
+  return m ? m[1].toLowerCase() : '';
+}
 function openSearchFromBtn(btn) {
   var imdbId = btn.getAttribute('data-imdb');
   var mediaType = btn.getAttribute('data-mtype') || 'movie';
@@ -4727,7 +4743,84 @@ function openSearchFromBtn(btn) {
   var mediaTitle = btn.getAttribute('data-media-title') || '';
   var yearAttr = btn.getAttribute('data-year');
   var mediaYear = yearAttr ? parseInt(yearAttr, 10) : null;
-  openSearchModal(imdbId, mediaType, season ? parseInt(season, 10) : null, episode ? parseInt(episode, 10) : null, label, mediaTitle, mediaYear);
+  var open = function(id) {
+    openSearchModal(id, mediaType, season ? parseInt(season, 10) : null, episode ? parseInt(episode, 10) : null, label, mediaTitle, mediaYear);
+  };
+  _searchManualBtn = null;
+  if (imdbId) { open(imdbId); return; }
+  var key = _manualImdbKey(mediaType, mediaTitle, yearAttr);
+  // The search modal offers "Change IMDb ID" for an id the user typed (a
+  // well-formed but wrong id would otherwise stick until a reload).
+  if (_manualImdb[key]) { _searchManualBtn = btn; open(_manualImdb[key]); return; }
+  askImdbId(mediaTitle || label).then(function(id) {
+    if (!id) return;
+    _manualImdb[key] = id;
+    _searchManualBtn = btn;
+    open(id);
+  });
+}
+var _searchManualBtn = null;
+function changeManualImdb() {
+  var btn = _searchManualBtn;
+  if (!btn) return;
+  delete _manualImdb[_manualImdbKey(btn.getAttribute('data-mtype') || 'movie',
+    btn.getAttribute('data-media-title') || '', btn.getAttribute('data-year'))];
+  closeSearchModal();
+  openSearchFromBtn(btn);
+}
+
+// Small dialog asking for an IMDb id; resolves with 'tt…' or '' (cancelled).
+function askImdbId(title) {
+  return new Promise(function(resolve) {
+    var overlay = document.createElement('div');
+    overlay.className = 'search-overlay';
+    overlay.id = 'imdb-ask-overlay';
+    var html = '<div class="search-dialog" style="max-width:460px" role="dialog" aria-modal="true" aria-labelledby="imdb-ask-title">';
+    html += '<div class="search-dialog-hdr"><h3 id="imdb-ask-title">IMDb ID for ' + esc(title || 'this title') + '</h3>';
+    html += '<button class="search-dialog-close" id="imdb-ask-close" title="Close">&times;</button></div>';
+    html += '<div class="search-dialog-body" style="min-height:0">';
+    html += '<p style="margin:0 0 10px;color:var(--text2);font-size:.9em">The library has no IMDb match for this title, so the torrent search needs its ID. Paste the ID or the link of its imdb.com page.</p>';
+    html += '<label for="imdb-ask-input" style="display:block;font-size:.85em;margin-bottom:4px">IMDb ID</label>';
+    html += '<input id="imdb-ask-input" type="text" inputmode="text" autocomplete="off" spellcheck="false" placeholder="tt0133093" aria-describedby="imdb-ask-err" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font:inherit">';
+    html += '<div id="imdb-ask-err" role="alert" style="min-height:1.3em;margin-top:6px;color:var(--red);font-size:.85em"></div>';
+    html += '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">';
+    html += '<button class="btn btn-ghost" id="imdb-ask-cancel">Cancel</button>';
+    html += '<button class="btn btn-primary" id="imdb-ask-ok">Search</button></div>';
+    html += '</div></div>';
+    overlay.innerHTML = html;
+    document.body.appendChild(overlay);
+    document.body.style.overflow = 'hidden';
+    var input = overlay.querySelector('#imdb-ask-input');
+    var err = overlay.querySelector('#imdb-ask-err');
+    var done = function(id) {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+      if (!document.querySelector('.search-overlay')) document.body.style.overflow = '';
+      _modalA11yClose();
+      resolve(id);
+    };
+    var submit = function() {
+      var id = _parseImdbId(input.value);
+      if (!id) {
+        err.textContent = 'That is not an IMDb ID. It looks like tt0133093 (tt and 7 or 8 digits).';
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+        return;
+      }
+      done(id);
+    };
+    var onKey = function(e) {
+      if (e.key === 'Escape') { e.stopImmediatePropagation(); e.preventDefault(); done(''); }
+      else if (e.key === 'Enter' && e.target === input) { e.preventDefault(); submit(); }
+    };
+    document.addEventListener('keydown', onKey);
+    overlay.onclick = function(e) { if (e.target === overlay) done(''); };
+    overlay.querySelector('#imdb-ask-close').onclick = function() { done(''); };
+    overlay.querySelector('#imdb-ask-cancel').onclick = function() { done(''); };
+    overlay.querySelector('#imdb-ask-ok').onclick = submit;
+    input.addEventListener('input', function() { err.textContent = ''; input.removeAttribute('aria-invalid'); });
+    _modalA11yOpen(overlay, input);
+  });
 }
 
 function openSearchModal(imdbId, mediaType, season, episode, displayTitle, mediaTitle, mediaYear) {
@@ -4742,6 +4835,7 @@ function openSearchModal(imdbId, mediaType, season, episode, displayTitle, media
 
   var html = '<div class="search-dialog" role="dialog" aria-modal="true" aria-labelledby="search-dialog-title">';
   html += '<div class="search-dialog-hdr"><h3 id="search-dialog-title">Search: ' + esc(headerTitle) + '</h3>';
+  if (_searchManualBtn) html += '<button class="btn btn-ghost btn-sm" style="margin-left:auto;margin-right:8px" onclick="changeManualImdb()" title="Searching with the IMDb ID you entered (' + escAttr(imdbId) + ')">Change IMDb ID</button>';
   html += '<button class="search-dialog-close" onclick="closeSearchModal()" title="Close">&times;</button></div>';
   html += '<div class="search-dialog-body" id="search-body">';
   html += '<div style="text-align:center;padding:24px 0;color:var(--text3)"><span class="spinner" style="display:inline-block;width:16px;height:16px;border:2px solid var(--border);border-top-color:var(--blue);border-radius:50%;animation:spin .6s linear infinite;vertical-align:middle;margin-right:8px"></span>Searching indexers\u2026</div>';
@@ -4807,6 +4901,7 @@ function closeSearchModal() {
   document.body.style.overflow = '';
   document.removeEventListener('keydown', _searchModalKeyHandler);
   _modalA11yClose();
+  _searchManualBtn = null;
   // Clear add-context so a future addSearchResult call (e.g. from a
   // future code path that reuses the helper) can't mis-tag an unrelated
   // event with stale show/episode context.

@@ -292,6 +292,17 @@ def _restart_plex_debrid(changed):
     with lifecycle_lock:
         with _registry_lock:
             entries = [e for e in _process_registry if e['process_name'].lower() == 'plex_debrid']
+            # Take every instance away from the process monitor first, the way
+            # stop_process() does for a running one.  A plex_debrid that had
+            # crashed before this reload is not stopped below, so its restart
+            # policy would stay armed and the monitor could relaunch it while
+            # this reload does the same — two plex_debrid processes, one of
+            # them unsupervised.  The monitor checks the policy under this
+            # lock right before it spawns, so from here on it starts nothing;
+            # one it spawned a moment ago is running and is stopped below.
+            # The relaunch at the end re-arms the policy.
+            for e in entries:
+                e['handler'].restart_policy = None
         for e in entries:
             h = e['handler']
             if h.process and h.process.poll() is None:
@@ -322,14 +333,21 @@ def _restart_plex_debrid(changed):
                 logger.info("[reload] Aborting restart — shutdown in progress")
                 return False
             h = e['handler']
-            if h.process and h.process.poll() is None:
-                logger.warning("[reload] plex_debrid is still running after stop — not starting a second one")
-                from utils.processes import RestartPolicy
-                h.restart_policy = RestartPolicy()   # the monitor restarts it once it exits
-                continue
-            logger.info("[reload] Starting plex_debrid")
-            h.restart_process()
-            started = True
+            # The hook may sleep and fork: run it before taking the registry
+            # lock (as the monitor's _handle_restart does).
+            h.run_pre_restart()
+            with _registry_lock:
+                if _proc_mod._shutting_down:
+                    logger.info("[reload] Aborting restart — shutdown in progress")
+                    return False
+                if h.process and h.process.poll() is None:
+                    logger.warning("[reload] plex_debrid is still running after stop — not starting a second one")
+                    from utils.processes import RestartPolicy
+                    h.restart_policy = RestartPolicy()   # the monitor restarts it once it exits
+                    continue
+                logger.info("[reload] Starting plex_debrid")
+                h.restart_process(run_pre_restart=False)
+                started = True
     return started
 
 
