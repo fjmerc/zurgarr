@@ -66,8 +66,16 @@ def clean_env(monkeypatch):
     return monkeypatch
 
 
+@pytest.fixture(scope='session')
+def _config_dir_base(tmp_path_factory):
+    return str(tmp_path_factory.mktemp('config'))
+
+
+_config_dir_seq = iter(range(10 ** 9))
+
+
 @pytest.fixture(autouse=True)
-def _isolate_config_dir(tmp_path_factory):
+def _isolate_config_dir(_config_dir_base):
     """Point the state files that default to /config at a per-test temp
     dir.  Without this, scanner tests wrote library_cache.json and
     wanted_memos.json (and the duplicate tidy its manifest) into the real
@@ -75,7 +83,9 @@ def _isolate_config_dir(tmp_path_factory):
     paths still override this.  No monkeypatch on purpose (teardown order).
     """
     import utils.scheduled_tasks as st
-    d = str(tmp_path_factory.mktemp('config'))
+    # one plain mkdir per test: tmp_path_factory.mktemp gets slow by the thousand
+    d = os.path.join(_config_dir_base, str(next(_config_dir_seq)))
+    os.mkdir(d)
     names = ('_DUPLICATE_TIDY_MANIFEST', '_DUPLICATE_TIDY_PENDING',
              '_DUPLICATE_TIDY_HALT', '_PLEX_PRUNE_HALT')
     saved = {n: getattr(st, n) for n in names}
