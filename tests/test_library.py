@@ -503,6 +503,286 @@ class TestCollectEpisodes:
         assert set(eps.keys()) == {(1, 1), (2, 1), (4, 1)}
 
 
+class TestSameShowSubdirs:
+    """Packs whose per-season subfolders repeat the show name
+    ("Pagan Peak (2019) S02", QxR style) or carry the release name
+    ("The.Penguin.S01E04.1080p...", single-episode torrents) aren't season
+    dirs, so their episodes were invisible (prod: Pagan Peak S02E03/E07
+    stuck for 10 days with the pack on the mount).  Their SxxEyy-tagged
+    files count; untagged files, junk folders and another show's folder
+    don't."""
+
+    def _touch(self, *parts):
+        os.makedirs(os.path.dirname(os.path.join(*parts)), exist_ok=True)
+        open(os.path.join(*parts), 'w').close()
+
+    def test_title_prefixed_season_subdirs_collected(self, tmp_dir):
+        pack = os.path.join(tmp_dir, "Pagan Peak (2019) S01-S03 (1080p BluRay x265 Silence)")
+        self._touch(pack, "Pagan Peak (2019) S01", "Pagan Peak (2019) - S01E01 - Darkness.mkv")
+        self._touch(pack, "Pagan Peak (2019) S02", "Pagan Peak (2019) - S02E03 - You Are My Brother.mkv")
+        eps = _collect_episodes(pack)
+        assert set(eps) == {(1, 1), (2, 3)}
+        assert eps[(2, 3)]['path'].endswith("S02E03 - You Are My Brother.mkv")
+        assert eps[(2, 3)]['folder'] == os.path.basename(pack)
+
+    def test_release_named_subdir_collected(self, tmp_dir):
+        rel = os.path.join(tmp_dir, "The Penguin S01E04 1080p AMZN WEB-DL DDP5 1 H 264-FLUX[TGx]")
+        self._touch(rel, "The.Penguin.S01E04.1080p.AMZN.WEB-DL.DDP5.1.H.264-FLUX",
+                    "The.Penguin.S01E04.1080p.AMZN.WEB-DL.DDP5.1.H.264-FLUX.mkv")
+        assert set(_collect_episodes(rel)) == {(1, 4)}
+
+    def test_untagged_junk_and_other_show_subdirs_ignored(self, tmp_dir):
+        pack = os.path.join(tmp_dir, "Pagan Peak (2019) S01-S03 (1080p BluRay)")
+        self._touch(pack, "Pagan Peak (2019) S01", "episode one.mkv")          # untagged
+        self._touch(pack, "Pagan Peak (2019) Extras", "Pagan Peak S01E01 Making Of.mkv")
+        self._touch(pack, "Pagan Peak Sample", "Pagan.Peak.S01E02.sample.mkv")
+        self._touch(pack, "Barry (2018) S01", "Barry (2018) - S01E01 - Chapter One.mkv")
+        assert _collect_episodes(pack) == {}
+
+    def test_webdav_collector_matches_fuse_collector(self):
+        pack = "Pagan Peak (2019) S01-S03 (1080p BluRay x265 Silence)"
+        contents = {'files': [], 'season_files': {
+            "Pagan Peak (2019) S02": [
+                ("Pagan Peak (2019) - S02E03 - You Are My Brother.mkv", 5, "/m/a.mkv"),
+                ("Pagan Peak (2019) - S02E04.nfo", 1, "/m/a.nfo"),
+            ],
+            "Pagan Peak (2019) Extras": [("Pagan Peak S01E01 Making Of.mkv", 5, "/m/x.mkv")],
+        }}
+        eps = LibraryScanner._collect_episodes_from_webdav(contents, pack)
+        assert set(eps) == {(2, 3)}
+        assert eps[(2, 3)]['path'] == "/m/a.mkv"
+
+    def test_untagged_video_keeps_whole_release_out(self, tmp_dir):
+        """One untagged video in any same-show subfolder and none of them
+        count: a release the scan can't fully account for must never read
+        as seen (prefer-local would delete it while that file went
+        unchecked)."""
+        pack = "Pagan Peak (2019) S01-S03 (1080p BluRay)"
+        contents = {'files': [], 'season_files': {
+            "Pagan Peak (2019) S01": [("Pagan Peak (2019) - S01E01.mkv", 5, "/m/1.mkv")],
+            "Pagan Peak (2019) S02": [("Pagan Peak - 2x01.mkv", 5, "/m/2.mkv")],
+        }}
+        assert LibraryScanner._collect_episodes_from_webdav(contents, pack) == {}
+        root = os.path.join(tmp_dir, pack)
+        self._touch(root, "Pagan Peak (2019) S01", "Pagan Peak (2019) - S01E01.mkv")
+        self._touch(root, "Pagan Peak (2019) S02", "Pagan Peak - 2x01.mkv")
+        assert _collect_episodes(root) == {}
+
+    def test_season_folders_win_over_same_show_subdirs(self):
+        contents = {'files': [], 'season_files': {
+            "Season 1": [("Show - S01E01 - A.mkv", 5, "/m/season.mkv")],
+            "Show (2020) S01": [("Show (2020) - S01E01 - A.mkv", 5, "/m/same.mkv")],
+        }}
+        eps = LibraryScanner._collect_episodes_from_webdav(contents, "Show (2020) S01-S02 1080p")
+        assert eps[(1, 1)]['path'] == "/m/season.mkv"
+
+    def test_two_shows_one_title_pack(self, tmp_dir):
+        """A "(1978) + (2004)" pack holds two shows under one title.  The
+        other year's folder never counts — and since the release then holds
+        content the scan can't place, its own year's folder doesn't either:
+        a release that counts as seen may be deleted by prefer-local, which
+        would take the other show with it."""
+        pack = "Battlestar Galactica (1978) + (2004) Complete Series 1080p"
+        contents = {'files': [], 'season_files': {
+            "Battlestar Galactica (1978) S01": [("Battlestar Galactica (1978) - S01E01.mkv", 5, "/m/78.mkv")],
+            "Battlestar Galactica (2004) S01": [("Battlestar.Galactica.2004.S01E01.mkv", 5, "/m/04.mkv")],
+        }}
+        assert LibraryScanner._collect_episodes_from_webdav(contents, pack) == {}
+        root = os.path.join(tmp_dir, pack)
+        self._touch(root, "Battlestar Galactica (1978) S01", "Battlestar Galactica (1978) - S01E01.mkv")
+        self._touch(root, "Battlestar Galactica (2004) S01", "Battlestar.Galactica.2004.S01E01.mkv")
+        assert _collect_episodes(root) == {}
+
+    def test_deeper_video_blocks_same_show_credit(self, tmp_dir):
+        """Video nested below <release>/<subfolder>/ isn't read by the
+        collectors, so a release holding some is never fully accounted for:
+        its same-show folders don't count (prefer-local must not take it as
+        seen)."""
+        pack = "Pagan Peak (2019) S01-S03 (1080p BluRay)"
+        root = os.path.join(tmp_dir, pack)
+        self._touch(root, "Pagan Peak (2019) S01", "Pagan Peak (2019) - S01E01.mkv")
+        self._touch(root, "Pagan Peak (2019) S02", "Disc 1", "Pagan Peak (2019) - S02E01.mkv")
+        assert _collect_episodes(root) == {}
+        root2 = os.path.join(tmp_dir, "two", pack)
+        self._touch(root2, "Pagan Peak (2019) S01", "Pagan Peak (2019) - S01E01.mkv")
+        self._touch(root2, "Other Show", "Season 1", "Other.Show.S01E01.mkv")
+        assert _collect_episodes(root2) == {}
+        root3 = os.path.join(tmp_dir, "three", pack)
+        self._touch(root3, "Pagan Peak (2019) S01", "Pagan Peak (2019) - S01E01.mkv")
+        self._touch(root3, "Pagan Peak (2019) S01", "Subs", "English.srt")
+        assert set(_collect_episodes(root3)) == {(1, 1)}
+
+    def test_deep_media_flag_blocks_webdav_same_show_credit(self):
+        contents = {'files': [], 'deep_media': True, 'season_files': {
+            "Pagan Peak (2019) S02": [("Pagan Peak (2019) - S02E03.mkv", 5, "/m/a.mkv")],
+            "Season 3": [("Pagan Peak - S03E01.mkv", 5, "/m/s3.mkv")],
+        }}
+        eps = LibraryScanner._collect_episodes_from_webdav(contents, "Pagan Peak (2019) S01-S03")
+        assert set(eps) == {(3, 1)}        # Season folders still count
+
+    def test_folder_inside_a_season_folder_blocks_fuse_same_show_credit(self, tmp_dir):
+        root = os.path.join(tmp_dir, "Pagan Peak (2019) S01-S03 (1080p BluRay)")
+        self._touch(root, "Season 1", "Pagan Peak - S01E01.mkv")
+        self._touch(root, "Season 1", "Disc 2", "Pagan Peak - S01E05.mkv")
+        self._touch(root, "Pagan Peak (2019) S02", "Pagan Peak (2019) - S02E03.mkv")
+        assert set(_collect_episodes(root)) == {(1, 1)}
+
+    @pytest.mark.parametrize('inner, flagged', [
+        (["Other Show", "Season 1", "x.S01E01.mkv"], True),
+        (["Pagan Peak (2019) S02", "Disc 1", "x.mkv"], True),
+        (["Pagan Peak (2019) S02", "Subs", "English", "x.mkv"], False),   # junk on the way
+        (["Featurettes", "Behind", "x.mkv"], False),
+        (["Other Show", "Season 1", "cover.jpg"], False),                 # not video
+        (["Pagan Peak (2019) S02", "x.mkv"], False),                      # bucketed level
+    ])
+    def test_note_deep_media(self, inner, flagged):
+        bucket = {}
+        library._note_deep_media(bucket, inner)
+        assert bucket.get('deep_media', False) is flagged
+
+    def test_junk_and_season_siblings_dont_block(self):
+        """Extras, samples and Season folders next to same-show folders are
+        no foreign content."""
+        pack = "Pagan Peak (2019) S01-S03 (1080p BluRay)"
+        contents = {'files': [], 'season_files': {
+            "Pagan Peak (2019) S02": [("Pagan Peak (2019) - S02E03.mkv", 5, "/m/a.mkv")],
+            "Featurettes": [("making-of.mkv", 5, "/m/f.mkv")],
+            "Pagan Peak (2019) Extras": [("gag-reel.mkv", 5, "/m/g.mkv")],
+            "Season 3": [("Pagan Peak - S03E01.mkv", 5, "/m/s3.mkv")],
+            "Covers": [("cover.jpg", 5, "/m/c.jpg")],
+        }}
+        assert set(LibraryScanner._collect_episodes_from_webdav(contents, pack)) == {(2, 3), (3, 1)}
+
+    def test_local_library_scan_counts_same_show_subdirs(self, tmp_dir, monkeypatch):
+        """The local library reads show folders through the same collector:
+        an unsorted pack folder inside a local show folder counts too."""
+        monkeypatch.delenv('BLACKHOLE_SYMLINK_TARGET_BASE', raising=False)
+        monkeypatch.delenv('BLACKHOLE_SYMLINK_TARGET_BASE_TORBOX', raising=False)
+        local_tv = os.path.join(tmp_dir, 'local_tv')
+        with open(self._touch_path(local_tv, 'Pagan Peak (2019)', 'Pagan Peak (2019) S02',
+                                   'Pagan Peak (2019) - S02E03.mkv'), 'w') as f:
+            f.write('video')
+        scanner = LibraryScanner.__new__(LibraryScanner)
+        scanner._local_tv_path = local_tv
+        items = scanner._scan_local_shows()
+        assert [(i['title'], set(i['_episodes'])) for i in items] == [('Pagan Peak', {(2, 3)})]
+
+    def _touch_path(self, *parts):
+        os.makedirs(os.path.dirname(os.path.join(*parts)), exist_ok=True)
+        return os.path.join(*parts)
+
+    @pytest.mark.parametrize('name, release, expected', [
+        ("Pagan Peak (2019) S02", "Pagan Peak (2019) S01-S03 (1080p BluRay x265 Silence)", True),
+        ("Pagan Peak (2019) S02", "Pagan Peak AKA Der Pass (2019) S01-S03 [QxR]", True),
+        ("12.Monkeys.S03.1080p.BluRay.x265", "12 Monkeys S01-S04 1080p BluRay-WEBRip x265", True),
+        ("The.Penguin.S01E04.1080p.AMZN.WEB-DL", "The Penguin S01E04 1080p AMZN WEB-DL[TGx]", True),
+        ("Upstairs.and.Downstairs.S01", "Upstairs & Downstairs S01-S02 1080p", True),
+        ("Amélie S01", "Amelie S01-S02 1080p", True),
+        ("Trailer Park Boys (2001) S02", "Trailer Park Boys (2001) S01-S12", True),
+        ("Battlestar Galactica (2004) S01", "Battlestar Galactica (1978) + (2004) Complete", False),
+        ("Doctor Who (2005) S01", "Doctor Who Complete", False),       # yearless release
+        ("Battlestar Galactica S01", "Battlestar Galactica (1978) + (2004) Complete", False),
+        ("Show S01", "Show (2019-2023) S01-S05 1080p", False),          # undated, multi-year
+        ("Lioness.2023.S02E04.Five.1080p", "Lioness 2023 S02E04 Five Hundred Children", True),
+        ("Barry (2018) S01", "Pagan Peak (2019) S01-S03", False),      # another show
+        ("Pagan Peak (2019) Extras", "Pagan Peak (2019) S01-S03", False),
+        ("Sample", "Pagan Peak (2019) S01-S03", False),
+        ("Season 1", "Pagan Peak (2019) S01-S03", False),              # a Season dir
+        ("Shows S01", "shows", False),                                  # category folder
+        ("Doctor Who S01 1080p", "Doctor Who", False),                  # show-named folder
+        ("", "Pagan Peak (2019) S01-S03", False),
+        ("Pagan Peak S01", "", False),
+    ])
+    def test_same_show_subdir_truth_table(self, name, release, expected):
+        assert library._same_show_subdir(name, release) is expected
+
+
+class TestReleaseDirClimb:
+    """Helpers that climb from an episode file to its release folder treat
+    a same-show subfolder like a Season folder, so the release they name is
+    the torrent's, not the subfolder."""
+
+    PACK = "Pagan Peak (2019) S01-S03 (1080p BluRay x265 Silence)"
+
+    def test_seen_debrid_names_climbs_same_show_subdir(self):
+        p = f"/data/torbox/{self.PACK}/Pagan Peak (2019) S02/Pagan Peak (2019) - S02E03.mkv"
+        assert library._seen_debrid_names([p], are_files=True) == {self.PACK.lower()}
+
+    def test_seen_debrid_names_never_climbs_to_a_show_named_folder(self):
+        """A flat release under a folder named after the show (a category or
+        custom Zurg directory) is its own release: the folder above it is
+        no torrent."""
+        p = "/data/Pagan Peak/Pagan Peak S02E03 1080p WEB-DL/Pagan Peak S02E03.mkv"
+        assert library._seen_debrid_names([p], are_files=True) == {
+            "pagan peak s02e03 1080p web-dl"}
+
+    def test_seen_debrid_names_season_folder_unchanged(self):
+        p = "/data/torbox/Show S01 1080p/Season 1/Show.S01E01.mkv"
+        assert library._seen_debrid_names([p], are_files=True) == {"show s01 1080p"}
+
+    def test_switch_release_dir_climbs_same_show_subdir(self):
+        p = f"/data/torbox/{self.PACK}/Pagan Peak (2019) S02/Pagan Peak (2019) - S02E03.mkv"
+        assert library._switch_release_dir(p, "/data/torbox") == self.PACK
+
+    def test_release_folder_of_fallback_climbs_same_show_subdir(self):
+        p = f"/elsewhere/{self.PACK}/Pagan Peak (2019) S02/Pagan Peak (2019) - S02E03.mkv"
+        assert library._release_folder_of(p, []) == self.PACK
+
+    def test_switch_release_dir_season_folder_unchanged(self):
+        p = "/data/torbox/Show S01 1080p/Season 1/Show.S01E01.mkv"
+        assert library._switch_release_dir(p, "/data/torbox") == "Show S01 1080p"
+
+    def test_switch_release_dir_flat_release_at_mount_root(self):
+        p = "/data/torbox/Pagan Peak S02E03 1080p WEB-DL/Pagan Peak S02E03.mkv"
+        assert library._switch_release_dir(p, "/data/torbox") == "Pagan Peak S02E03 1080p WEB-DL"
+
+    def test_switch_release_dir_season_folder_at_mount_root_is_none(self):
+        p = "/data/torbox/Season 3 (BluRay)/Show.S03E01.mkv"
+        assert library._switch_release_dir(p, "/data/torbox") is None
+
+    def test_release_folder_of_season_shaped_grandparent(self):
+        """The climb aborts when the folder above a Season folder is itself
+        season-shaped — the file's folder is then the release."""
+        p = "/elsewhere/S01/Season 1/Show.S01E01.mkv"
+        assert library._release_folder_of(p, []) == "Season 1"
+
+
+class TestWebdavScanSameShowPacks:
+    """Zurg WebDAV (Real-Debrid) scan: same-show subfolders count, and
+    video nested too deep to bucket blocks that credit."""
+
+    def _scan(self, monkeypatch, extra):
+        scanner = TestWebDAVUnsupportedMemoization._make_scanner(
+            TestWebDAVUnsupportedMemoization())
+        monkeypatch.setattr(library, '_discover_zurg_url', lambda mp: 'http://zurg:9999')
+        monkeypatch.setattr(library, '_get_zurg_auth', lambda: None)
+        pack = 'Pagan Peak (2019) S01-S03 (1080p BluRay x265 Silence)'
+        base = f'/dav/shows/{pack}'
+        entries = [
+            {'href': '/dav/shows/', 'name': 'shows', 'is_collection': True, 'size': 0},
+            {'href': f'{base}/', 'name': pack, 'is_collection': True, 'size': 0},
+            {'href': f'{base}/Pagan Peak (2019) S02/Pagan Peak (2019) - S02E03.mkv',
+             'name': 'x.mkv', 'is_collection': False, 'size': 5},
+        ] + [{'href': f'{base}/{e}', 'name': 'y.mkv', 'is_collection': False, 'size': 5}
+             for e in extra]
+
+        def fake_propfind(url, depth, auth, timeout):
+            if depth == 1:
+                return [{'href': '/dav/', 'name': '', 'is_collection': True, 'size': 0},
+                        {'href': '/dav/shows/', 'name': 'shows', 'is_collection': True, 'size': 0}]
+            return entries
+        monkeypatch.setattr('utils.webdav.propfind', fake_propfind)
+        _movies, shows = scanner._webdav_scan_mount()
+        return {k for s in shows for k in s.get('_episodes', {})}
+
+    def test_same_show_subfolder_counts(self, monkeypatch):
+        assert (2, 3) in self._scan(monkeypatch, [])
+
+    def test_deep_video_blocks_it(self, monkeypatch):
+        assert (2, 3) not in self._scan(
+            monkeypatch, ['Other Show/Season 1/Other.Show.S01E01.mkv'])
+
+
 class TestSeasonDirPattern:
     """_SEASON_DIR_PATTERN accepts plain and bracket-qualified season
     dirs; junk qualifiers (anywhere in the tail, bracketed or not) are
@@ -8631,6 +8911,80 @@ class TestScanTorboxViaApi:
             assert item['source'] == 'debrid'
             assert item['source_debrid'] == 'torbox'
 
+    def test_dead_torrents_skipped(self):
+        """TorBox keeps expired / "reported missing" torrents in mylist
+        (finished, no longer present) but its mount drops their folders.
+        Indexing them made a dead copy outrank a live pack, so the episode
+        never linked (prod: Barry S03, 6 episodes)."""
+        torrents = [
+            {'name': 'Dead.Show.S01E01', 'download_finished': True, 'download_present': False,
+             'files': [{'name': 'Dead.Show.S01E01/Dead.Show.S01E01.mkv', 'size': 5}]},
+            {'name': 'Live.Show.S01E01', 'download_finished': True, 'download_present': True,
+             'files': [{'name': 'Live.Show.S01E01/Live.Show.S01E01.mkv', 'size': 5}]},
+            {'name': 'Caching.Show.S01E01', 'download_finished': False, 'download_present': False,
+             'files': [{'name': 'Caching.Show.S01E01/Caching.Show.S01E01.mkv', 'size': 5}]},
+            {'name': 'Legacy.Show.S01E01',       # no state fields: kept
+             'files': [{'name': 'Legacy.Show.S01E01/Legacy.Show.S01E01.mkv', 'size': 5}]},
+        ]
+        _, _, shows = self._scan(torrents)
+        assert sorted(s['title'] for s in shows) == ['Caching Show', 'Legacy Show', 'Live Show']
+
+    def test_mostly_dead_listing_is_distrusted(self):
+        """Most of the account "finished, not present" at once is a TorBox
+        reply to distrust: the scan reports itself incomplete so the
+        last-good listing is kept instead of every TB title going Wanted."""
+        torrents = [
+            {'name': f'Show{i}.S01E01', 'download_finished': True, 'download_present': i >= 15,
+             'files': [{'name': f'Show{i}.S01E01/Show{i}.S01E01.mkv', 'size': 5}]}
+            for i in range(20)
+        ]
+        scanner, movies, shows = self._scan(torrents)
+        assert (movies, shows) == ([], [])
+        assert scanner._last_scan_mount_truncated is True
+
+    def test_a_few_dead_rows_are_just_left_out(self):
+        torrents = [
+            {'name': f'Show{i}.S01E01', 'download_finished': True, 'download_present': i >= 11,
+             'files': [{'name': f'Show{i}.S01E01/Show{i}.S01E01.mkv', 'size': 5}]}
+            for i in range(30)
+        ]
+        scanner, _, shows = self._scan(torrents)
+        assert len(shows) == 19
+        assert scanner._last_scan_mount_truncated is False
+
+    def test_deeper_video_in_api_listing_blocks_same_show_credit(self):
+        pack = 'Pagan Peak (2019) S01-S03 (1080p BluRay x265 Silence)'
+        def files(extra):
+            return [{'name': f'{pack}/Pagan Peak (2019) S02/Pagan Peak (2019) - S02E03.mkv', 'size': 5},
+                    {'name': f'{pack}/{extra}', 'size': 5}]
+        _, _, shows = self._scan([{'name': pack, 'files': files(
+            'Other Show/Season 1/Other.Show.S01E01.mkv')}])
+        assert all((2, 3) not in s['_episodes'] for s in shows)
+        _, _, shows = self._scan([{'name': pack, 'files': files(
+            'Pagan Peak (2019) S02/Subs/English/sub.mkv')}])
+        assert [set(s['_episodes']) for s in shows] == [{(2, 3)}]
+
+    def test_live_pack_wins_over_dead_single(self):
+        """The Pagan Peak case end to end: a dead single-episode torrent and
+        a live QxR pack with title-prefixed season subfolders."""
+        pack = 'Pagan Peak (2019) S01-S03 (1080p BluRay x265 Silence)'
+        single = 'www.UIndex.org    -    Pagan Peak S02E03 You Are My Brother 1080p WEB-DL'
+        torrents = [
+            {'name': single, 'download_finished': True, 'download_present': False,
+             'files': [{'name': f'{single}/Pagan Peak S02E03 You Are My Brother 1080p WEB-DL.mkv',
+                        'size': 5}]},
+            {'name': 'Pagan Peak AKA Der Pass (2019) S01-S03 [QxR]',
+             'download_finished': True, 'download_present': True,
+             'files': [{'name': f'{pack}/Pagan Peak (2019) S02/Pagan Peak (2019) - S02E0{e} - X.mkv',
+                        'size': 5} for e in (3, 6, 7)]},
+        ]
+        _, _, shows = self._scan(torrents)
+        assert len(shows) == 1
+        eps = shows[0]['_episodes']
+        assert set(eps) == {(2, 3), (2, 6), (2, 7)}
+        assert eps[(2, 3)]['path'] == os.path.join(
+            self.TB_MOUNT, pack, 'Pagan Peak (2019) S02', 'Pagan Peak (2019) - S02E03 - X.mkv')
+
     def test_synthesized_paths_are_under_mount(self):
         """The make-or-break property: every episode/movie path must live
         under the TB mount so _resolve_symlink_target maps it to the TB
@@ -8875,6 +9229,31 @@ class TestParseTbTimestamp:
         assert _parse_tb_timestamp(12345) == 0
 
 
+class TestDeliveredHashes:
+    """_delivered_hashes: hashes on a configured account, minus copies the
+    provider expired / reported missing, plus TB-alt swaps."""
+
+    @pytest.fixture
+    def svc(self, monkeypatch):
+        import utils.search as search
+        import utils.history as history
+        state = {'have': {'a' * 40, 'b' * 40}, 'dead': {'b' * 40}}
+        monkeypatch.setattr(search, 'list_configured_services', lambda: ['torbox'])
+        monkeypatch.setattr(search, '_resolve_service_key', lambda s: 'k')
+        monkeypatch.setattr(search, '_existing_hashes',
+                            lambda s, k, **kw: None if state['have'] is None else set(state['have']))
+        monkeypatch.setattr(search, 'dead_only_hashes', lambda s, k: set(state['dead']))
+        monkeypatch.setattr(history, 'events_since', lambda start: [])
+        return state
+
+    def test_dead_copy_is_not_delivered(self, svc):
+        assert library._delivered_hashes(0) == {'a' * 40}
+
+    def test_unlistable_account_is_unknown(self, svc):
+        svc['have'] = None
+        assert library._delivered_hashes(0) is None
+
+
 class TestRecoverWantedViaTorbox:
     """Wanted→TorBox proactive recovery pass (_recover_wanted_via_debrid)."""
 
@@ -8923,12 +9302,45 @@ class TestRecoverWantedViaTorbox:
             return {h: state['cache_cached'] for h in hashes}
         monkeypatch.setattr(search, 'check_debrid_cache', _cache)
 
+        state['dead_copies'] = set()   # hashes whose only account copy is dead
+        monkeypatch.setattr(search, 'dead_only_hashes',
+                            lambda *a, **kw: set(state['dead_copies']))
+
         def _add(info_hash, **kw):
             state['adds'].append({'info_hash': info_hash, **kw})
+            if info_hash in state['dead_copies']:
+                return {'success': False, 'torrent_id': '', 'service': 'torbox',
+                        'error': 'Only an expired copy is in the debrid account',
+                        'dead_copy': True}
             return {'success': True, 'torrent_id': 't', 'service': 'torbox'}
         monkeypatch.setattr(search, 'add_to_debrid', _add)
 
         return state
+
+    def test_expired_copy_moves_on_to_the_next_cached_release(self, wire):
+        """The best cached release is only an expired copy in the TB account
+        (TorBox lists it, nothing plays): recovery adds the next cached one
+        instead of standing behind the dead copy forever."""
+        wire['dead_copies'] = {'a' * 40}
+        sc = self._scanner()
+        sc._recover_wanted_via_debrid([], [self._ghost()], {})
+        assert [a['info_hash'] for a in wire['adds']] == ['a' * 40, 'b' * 40]
+
+    def test_every_cached_release_an_expired_copy_adds_nothing(self, wire):
+        wire['dead_copies'] = {'a' * 40, 'b' * 40}
+        sc = self._scanner()
+        sc._recover_wanted_via_debrid([], [self._ghost()], {})
+        assert [a['info_hash'] for a in wire['adds']] == ['a' * 40, 'b' * 40]
+        assert 'tt1234567' in sc._wanted_tb_cooldown
+
+    def test_all_dead_copies_warning_says_what_to_do(self, wire, caplog):
+        import logging
+        wire['dead_copies'] = {'a' * 40, 'b' * 40}
+        with caplog.at_level(logging.WARNING):
+            self._scanner()._recover_wanted_via_debrid([], [self._ghost()], {})
+        assert any('only an expired copy' in r.getMessage()
+                   and 'remove those torrents from TorBox' in r.getMessage()
+                   for r in caplog.records)
 
     def test_recovers_cached_wanted_movie(self, wire):
         sc = self._scanner()
@@ -9096,6 +9508,16 @@ class TestRecoverWantedViaTorbox:
         with self._arrs(radarr_grabs={'D' * 40: [{'movieId': 9}]}):
             self._scanner()._recover_wanted_via_debrid([], [self._ghost()], {})
         assert wire['adds'] == []
+
+    def test_grab_whose_only_copy_expired_is_not_delivered(self, wire, account):
+        """The grab's torrent is in the account but TorBox expired it (or
+        reported it missing): nothing reached the library, so the title is
+        recovered rather than held as "on its way"."""
+        account['hashes'] = {'d' * 40}
+        wire['dead_copies'] = {'d' * 40}
+        with self._arrs(radarr_grabs={'D' * 40: [{'movieId': 9}]}):
+            self._scanner()._recover_wanted_via_debrid([], [self._ghost()], {})
+        assert len(wire['adds']) == 1
 
     def test_rejected_grab_is_still_recovered(self, wire, account):
         """Red October shape: the grab was uncached and never added."""

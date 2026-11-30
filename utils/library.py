@@ -602,10 +602,11 @@ def _replaces_extras(group, new_path):
 def _seen_debrid_names(paths, are_files):
     """Release keys (``_same_release_key``) of the release folders in the
     debrid paths a scan saw — the torrent's own folder only: never a file
-    name, a "Season N" subfolder or the mount's directories, so nothing the
-    scan didn't enumerate counts as seen.  *are_files*: the paths end in a
-    file (episodes, ``<release>/[Season N/]<file>``) rather than the release
-    folder itself (movies)."""
+    name, a "Season N" or same-show subfolder (``_is_release_subdir``) or
+    the mount's directories, so nothing the scan didn't enumerate counts
+    as seen.  *are_files*: the paths end in a file (episodes,
+    ``<release>/[Season N/]<file>``) rather than the release folder itself
+    (movies)."""
     keys = set()
     for p in paths:
         if not p:
@@ -613,7 +614,8 @@ def _seen_debrid_names(paths, are_files):
         p = os.path.normpath(p)
         if are_files:
             p = os.path.dirname(p)
-            if _match_season_dir(os.path.basename(p)):
+            if _is_release_subdir(os.path.basename(p),
+                                  os.path.basename(os.path.dirname(p))):
                 p = os.path.dirname(p)          # <release>/<Season N>/<file>
         keys.add(_same_release_key(os.path.basename(p)))
     return keys
@@ -904,6 +906,117 @@ def _match_season_dir(name):
         return None
     return m
 
+
+def _is_junk_folder(name):
+    """A non-media folder inside a release (extras, samples, subs, NAS
+    metadata...): ``_SKIP_FOLDERS`` by name, or junk vocabulary anywhere in
+    it (``_SEASON_DIR_JUNK_TAIL``)."""
+    return name.lower() in _SKIP_FOLDERS or bool(_SEASON_DIR_JUNK_TAIL.search(name))
+
+
+# "X AKA Y" in a release title: either side names the show ("Pagan Peak
+# AKA Der Pass (2019) S01-S03").
+_AKA_SPLIT_RE = re.compile(r'\s+a\.?k\.?a\.?\s+', re.IGNORECASE)
+
+
+def _title_match_keys(title):
+    """``_norm_for_matching`` keys of a parsed folder title and of each
+    side of an "X AKA Y" title."""
+    return {k for k in (_norm_for_matching(t) for t in
+                        [title or ''] + _AKA_SPLIT_RE.split(title or '')) if k}
+
+
+def _same_show_subdir(name, release_name):
+    """Whether *name*, a subfolder of the release folder *release_name*, is
+    not a Season folder but holds the same show's episodes: QxR-style packs
+    repeat the show in each season folder ("Pagan Peak (2019) S02" inside
+    "Pagan Peak (2019) S01-S03 (...)"), and single-episode torrents nest
+    the file in a folder named after the release.  Both read as the
+    release's own title.  Only SxxEyy-tagged files inside count (callers'
+    job): unlike a Season folder, the name gives no season to number
+    untagged files by.
+
+    Refused, so the folder stays invisible as before: junk folders (a junk
+    word the release name doesn't also carry — "Trailer Park Boys (2001)
+    S02" is fine), another show's folder, a subfolder whose year isn't the
+    release's ("(1978) + (2004)" packs hold two shows under one title, and
+    a yearless release can't vouch for a dated subfolder), and a "release"
+    that is only a title — a category or show folder ("shows", a custom
+    Zurg directory named after a show), never a torrent."""
+    if not name or not release_name or _match_season_dir(name):
+        return False
+    if name.lower() in _SKIP_FOLDERS:   # junk words are checked just below
+        return False
+    junk = ({w.lower() for w in _SEASON_DIR_JUNK_TAIL.findall(name)}
+            - {w.lower() for w in _SEASON_DIR_JUNK_TAIL.findall(release_name)})
+    if junk:
+        return False
+    rel_title, rel_year = _parse_folder_name(release_name)
+    sub_title, sub_year = _parse_folder_name(name)
+    rel_keys = _title_match_keys(rel_title)
+    if not rel_keys or _norm_for_matching(release_name) in rel_keys:
+        return False
+    if not (_title_match_keys(sub_title) & rel_keys):
+        return False
+    if sub_year is None:
+        # An undated folder can't say which show of a multi-year release
+        # ("(1978) + (2004)", "2019-2023") it holds.
+        title_words = set(_norm_for_matching(rel_title or '').split())
+        years = {y for y in _SWITCH_RAW_YEAR_RE.findall(release_name) if y not in title_words}
+        return len(years) < 2
+    return sub_year == rel_year
+
+
+def _foreign_subdir(name, files):
+    """Whether a release subfolder the caller found to be neither a Season
+    folder nor a same-show subfolder holds video outside junk: another
+    show's folder, as in a "(1978) + (2004)" pack.  Its release then holds
+    content the scan can't place, so its same-show subfolders don't count
+    either (the release must never read as fully seen)."""
+    if _is_junk_folder(name):
+        return False
+    return any(os.path.splitext(f)[1].lower() in MEDIA_EXTENSIONS for f, _sz, _p in files)
+
+
+def _note_deep_media(bucket, inner_parts):
+    """Flag a WebDAV/API folder bucket that holds video nested deeper than
+    ``<release>/<subfolder>/<file>`` outside junk folders.  The buckets
+    keep only the first two levels, so the collector can't place such a
+    file — and a release holding one must never count as fully seen
+    (``_same_show_subdir_episodes``)."""
+    if (len(inner_parts) > 2
+            and os.path.splitext(inner_parts[-1])[1].lower() in MEDIA_EXTENSIONS
+            and not any(_is_junk_folder(d) for d in inner_parts[:-1])):
+        bucket['deep_media'] = True
+
+
+def _same_show_subdir_episodes(subdir_files, folder_name):
+    """Episodes from a release's same-show subfolders (``_same_show_subdir``),
+    *subdir_files* a list of ``(fname, size, path)`` per subfolder.  Their
+    tagged media only — and none at all when any of them holds an untagged
+    video: the release then stays invisible as before, so it never counts as
+    fully seen (prefer-local deletes only torrents whose every file the scan
+    accounted for)."""
+    tagged = []
+    for files in subdir_files:
+        for fname, fsize, fpath in files:
+            if os.path.splitext(fname)[1].lower() not in MEDIA_EXTENSIONS:
+                continue
+            ep_match = _EPISODE_ID_PATTERN.search(fname)
+            if not ep_match:
+                return {}
+            tagged.append(((int(ep_match.group(1)), int(ep_match.group(2))),
+                           {'file': fname, 'path': fpath, 'size_bytes': fsize,
+                            'folder': folder_name}))
+    return dict(tagged)
+
+
+def _is_release_subdir(name, release_name):
+    """*name* is a folder inside the release *release_name* that holds its
+    episodes: a Season folder or a same-show subfolder."""
+    return bool(_match_season_dir(name)) or _same_show_subdir(name, release_name)
+
+
 # Plan 41 phase B.1 — TV markers beyond ``SxxExx``.  Without these,
 # season packs (``S22.COMPLETE``), multi-season packs (``S01-S04``),
 # and ``Season 3`` folders that don't carry per-episode markers in the
@@ -1151,9 +1264,14 @@ def _collect_episodes(folder_path):
 
     Returns dict: {(season_num, ep_num): {'file': str, 'path': str, 'folder': str}}
     Handles both structured (Season X subdirs) and flat layouts (S01E01.mkv
-    directly in folder).
+    directly in folder), plus the tagged files of same-show subfolders —
+    unless the release holds anything the scan can't place (see
+    ``_same_show_subdir_episodes``).
     """
     episodes = {}
+    same_show = []
+    other_dirs = []
+    nested = False
     folder_name = os.path.basename(folder_path)
     try:
         with os.scandir(folder_path) as it:
@@ -1161,12 +1279,24 @@ def _collect_episodes(folder_path):
                 if entry.is_dir(follow_symlinks=False):
                     season_match = _match_season_dir(entry.name)
                     if not season_match:
+                        if _same_show_subdir(entry.name, folder_name):
+                            same_show.append(_scandir_files(entry.path))
+                        else:
+                            other_dirs.append(entry)
                         continue
                     season_num = int(season_match.group(1))
                     try:
                         with os.scandir(entry.path) as season_it:
                             for f in season_it:
                                 if not f.is_file(follow_symlinks=False):
+                                    # A folder inside a Season folder isn't read:
+                                    # it blocks same-show credit whatever it
+                                    # holds — stricter than the WebDAV/API
+                                    # buckets, which flag only nested video
+                                    # (_note_deep_media); erring safe.
+                                    if (f.is_dir(follow_symlinks=False)
+                                            and not _is_junk_folder(f.name)):
+                                        nested = True
                                     continue
                                 ext = os.path.splitext(f.name)[1].lower()
                                 if ext not in MEDIA_EXTENSIONS:
@@ -1197,7 +1327,37 @@ def _collect_episodes(folder_path):
                             episodes[key] = {'file': entry.name, 'path': entry.path, 'size_bytes': sz, 'folder': folder_name}
     except (PermissionError, OSError, FileNotFoundError):
         pass
+    # Rejected subfolders are read only when same-show ones exist (no extra
+    # FUSE I/O for ordinary releases).
+    if same_show and not nested and not any(
+            _foreign_subdir(d.name, _scandir_files(d.path)) for d in other_dirs):
+        for key, info in _same_show_subdir_episodes(same_show, folder_name).items():
+            episodes.setdefault(key, info)
     return episodes
+
+
+def _scandir_files(path):
+    """``(name, size, path)`` of the regular files directly in *path*.  An
+    unreadable folder, or one holding a non-junk folder (whose contents this
+    doesn't read), reads as holding an untagged video, so the same-show pass
+    treats it as not understood rather than as empty."""
+    out = []
+    try:
+        with os.scandir(path) as it:
+            for f in it:
+                if f.is_dir(follow_symlinks=False):
+                    if not _is_junk_folder(f.name):
+                        out.append(('nested-folder.mkv', 0, f.path))
+                    continue
+                if f.is_file(follow_symlinks=False):
+                    try:
+                        sz = f.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        sz = 0
+                    out.append((f.name, sz, f.path))
+    except OSError:
+        return [('unreadable.mkv', 0, path)]
+    return out
 
 
 def _find_largest_movie_video(mount_dir):
@@ -1490,17 +1650,23 @@ def _get_zurg_auth():
 
 
 def _delivered_hashes(since):
-    """Lowercase info hashes zurgarr delivered: every torrent on a
-    configured debrid account, plus grabs the blackhole swapped for a TorBox
-    alternative since epoch *since*.  None when an account can't be listed."""
+    """Lowercase info hashes zurgarr delivered: every usable torrent on a
+    configured debrid account (not one the provider expired, reported
+    missing or errored — ``dead_only_hashes``), plus grabs the blackhole
+    swapped for a TorBox alternative since epoch *since*.  None when an
+    account can't be listed."""
     from utils import search as _search
     from utils import history as _hist
     out = set()
     for svc in _search.list_configured_services():
-        have = _search._existing_hashes(svc, _search._resolve_service_key(svc))
+        svc_key = _search._resolve_service_key(svc)
+        # A copy the provider expired (or reported missing) delivers nothing.
+        # Asked first: its listing also fills _existing_hashes' cache.
+        dead = _search.dead_only_hashes(svc, svc_key)
+        have = _search._existing_hashes(svc, svc_key)
         if have is None:
             return None
-        out |= have
+        out |= have - dead
     start = datetime.fromtimestamp(since, timezone.utc).isoformat(timespec='seconds')
     for e in _hist.events_since(start):
         meta = e.get('meta') or {}
@@ -3587,19 +3753,22 @@ def _release_folder_of(debrid_path, mount_target_pairs):
     component under its debrid mount — derived from the mount prefix, not by
     climbing past Season-dir names (a flat torrent literally named "Season 3
     (BluRay)" at mount root would make the climb overshoot to the mount root
-    and silently no-op the block).  The climb is kept only as a fallback for
-    paths under no known mount."""
+    and silently no-op the block).  The climb — past a Season folder or a
+    same-show subfolder — is kept only as a fallback for paths under no
+    known mount."""
     for mount, _base in mount_target_pairs:
         if debrid_path.startswith(mount + os.sep):
             return debrid_path[len(mount) + 1:].split(os.sep, 1)[0]
     parent = os.path.dirname(debrid_path)
     parent_name = os.path.basename(parent)
+    grandparent_name = os.path.basename(os.path.dirname(parent))
     if _match_season_dir(parent_name):
-        grandparent_name = os.path.basename(os.path.dirname(parent))
         # Abort the climb when the grandparent is empty or itself
         # season-shaped — the parent is then likely a flat release.
         if grandparent_name and not _match_season_dir(grandparent_name):
             return grandparent_name
+    elif _same_show_subdir(parent_name, grandparent_name):
+        return grandparent_name
     return parent_name
 
 
@@ -3644,10 +3813,15 @@ def _switch_alt_keys(entry):
 
 def _switch_release_dir(path, mount):
     """The release folder holding *path* under *mount*: the file's folder,
-    or the one above when that is a Season folder.  None at the mount root."""
+    or the one above when that is a Season folder or a same-show subfolder
+    (``_same_show_subdir``).  None at the mount root."""
     parent = os.path.dirname(path)
+    grandparent = os.path.dirname(parent)
     if _match_season_dir(os.path.basename(parent)):
-        parent = os.path.dirname(parent)
+        parent = grandparent
+    elif (grandparent.startswith(mount + os.sep)
+          and _same_show_subdir(os.path.basename(parent), os.path.basename(grandparent))):
+        parent = grandparent
     if not parent.startswith(mount + os.sep):
         return None
     return os.path.basename(parent)
@@ -3666,8 +3840,10 @@ def verify_switch_identity(local_path, debrid_path, local_root, media_type, moun
     its year, when it has one, must be within a year of the entry's.  A
     yearless movie release is refused, and so is a yearless show release
     unless it carries the entry's main title and no other Sonarr entry or
-    TMDB reboot family shares it.  Anything unknown refuses, and the next
-    pass retries.  Residual: a yearless show release of a same-named show
+    TMDB reboot family shares it.  A file in a same-show subfolder is judged
+    by that folder's name too, and both must pass: a "(1978) + (2004)" pack
+    reads as the 1978 show while its "(2004) S01" folder holds the other.
+    Anything unknown refuses, and the next pass retries.  Residual: a yearless show release of a same-named show
     that is in neither Sonarr nor the TMDB cache can still pass.
 
     mounts: debrid mount roots the release must sit under.
@@ -3712,54 +3888,80 @@ def verify_switch_identity(local_path, debrid_path, local_root, media_type, moun
     except Exception:
         families = set()
 
-    releases = []
+    # Each debrid path is judged by every folder naming it: its release,
+    # and the same-show subfolder the file sits in when there is one — a
+    # "(1978) + (2004)" pack reads as the 1978 show while its
+    # "... (2004) S01" folder holds the other one, so the subfolder's
+    # title and year must agree too.
+    candidates = []
     for path in (listed_debrid_path, debrid_path):
         if not path:
             continue
         mount = next((m.rstrip(os.sep) for m in mounts
                       if m and path.startswith(m.rstrip(os.sep) + os.sep)), None)
         name = mount and _switch_release_dir(path, mount)
-        if name and name not in releases:
-            releases.append(name)
-    if not releases:
+        if not name:
+            continue
+        names = [name]
+        holder = os.path.basename(os.path.dirname(path))
+        if holder != name and not _match_season_dir(holder):
+            names.append(holder)
+        if names not in candidates:
+            candidates.append(names)
+    if not candidates:
         return False, 'debrid file is under no known mount'
 
-    name = owner.get('title')
+    owner_title = owner.get('title')
     reason = ''
-    for release in releases:
-        if not is_tv and _is_extras_release(release):
-            reason = reason or f'release "{release}" holds only the film\'s extras'
-            continue
-        title, year = _parse_folder_name(release)
-        key = _switch_title_key(title)
-        if not key or key not in owner_keys:
-            reason = reason or f'release "{release}" reads as "{title}", not "{name}"'
-            continue
-        if not year:
-            # The parser stops at the first quality word, so an edition word
-            # hides a later year ("Dune.Extended.Edition.1984" -> no year).
-            title_words = set(key.split())
-            years = [int(m.group(0)) for m in _SWITCH_RAW_YEAR_RE.finditer(release)
-                     if m.group(0) not in title_words]
-            if years:
-                year = next((y for y in years if owner_year and abs(y - int(owner_year)) <= 1),
-                            years[0])
-        if year:
-            if not owner_year:
-                reason = reason or f'"{name}" has no year in Sonarr/Radarr to check {year} against'
-                continue
-            if abs(int(year) - int(owner_year)) > 1:
-                reason = reason or f'release "{release}" is from {year}, "{name}" from {owner_year}'
-                continue
-        elif not is_tv:
-            reason = reason or f'release "{release}" has no year to tell which "{title}" it is'
-            continue
-        elif key != main_key or key in shared or key in families:
-            reason = reason or (f'release "{release}" has no year and "{title}" '
-                                f'is the title of more than one show')
-            continue
-        return True, ''
+    for names in candidates:
+        why = next((w for w in (_switch_release_refusal(
+            release, is_tv, owner_keys, owner_year, main_key, shared, families,
+            owner_title)
+            for release in names) if w), '')
+        if not why:
+            return True, ''
+        reason = reason or why
     return False, reason
+
+
+def _switch_release_refusal(release, is_tv, owner_keys, owner_year, main_key,
+                            shared, families, name):
+    """Why *release* (a debrid folder name) can't be the arr title *name*,
+    or '' when it reads as that title (``verify_switch_identity``)."""
+    if not is_tv and _is_extras_release(release):
+        return f'release "{release}" holds only the film\'s extras'
+    title, year = _parse_folder_name(release)
+    key = _switch_title_key(title)
+    if not key or key not in owner_keys:
+        return f'release "{release}" reads as "{title}", not "{name}"'
+    if not year:
+        # The parser stops at the first quality word, so an edition word
+        # hides a later year ("Dune.Extended.Edition.1984" -> no year).
+        title_words = set(key.split())
+        years = [int(m.group(0)) for m in _SWITCH_RAW_YEAR_RE.finditer(release)
+                 if m.group(0) not in title_words]
+        if years:
+            year = next((y for y in years if owner_year and abs(y - int(owner_year)) <= 1),
+                        years[0])
+    if year:
+        if not owner_year:
+            return f'"{name}" has no year in Sonarr/Radarr to check {year} against'
+        if abs(int(year) - int(owner_year)) > 1:
+            return f'release "{release}" is from {year}, "{name}" from {owner_year}'
+    elif not is_tv:
+        return f'release "{release}" has no year to tell which "{title}" it is'
+    elif key != main_key or key in shared or key in families:
+        return (f'release "{release}" has no year and "{title}" '
+                f'is the title of more than one show')
+    return ''
+
+
+# A handful of finished-but-not-present TorBox rows is normal (prod
+# 2026-11-30: 24 expired / reported missing of 1,633).  _scan_torbox_via_api
+# leaves those out, but distrusts the whole listing when there are more
+# than this many AND they are over half of the finished rows — a reply to
+# doubt, not a mass expiry.  At or below the floor they are always left out.
+_TB_DEAD_ROWS_TRUST_FLOOR = 10
 
 
 class LibraryScanner:
@@ -7115,33 +7317,44 @@ class LibraryScanner:
                     # Without this, a throttled pass mints false give-up
                     # strikes on evidence that was never collected.
                     tb_probe_ok = False
-                cached = next(
-                    (r for r in probe if cmap.get(r['info_hash'])), None)
-                if cached:
-                    # season_cls is empty for non-season targets, so this
-                    # collapses to ep_str everywhere else.
-                    add_ep = (f"S{season:02d}"
-                              if season_cls.get(cached['info_hash']) == 'pack'
-                              else ep_str)
-                    try:
-                        result = _search.add_to_debrid(
-                            cached['info_hash'],
-                            title=cached.get('title') or media_title or '',
-                            media_title=media_title,
-                            episode=add_ep,
-                            service='torbox',
-                            api_key=tb_key,
-                            cause='wanted_tb_recovered',
-                            source='library',
-                            expect=_wanted_expect(media_type, season, episode,
-                                                  season_cls.get(cached['info_hash']),
-                                                  key=key),
-                        )
-                    except Exception as e:
-                        logger.error(
-                            f"[library] Wanted→TB recovery add failed for "
-                            f"{media_title!r}: {type(e).__name__}")
-                        result = {}
+                cached_all = [r for r in probe if cmap.get(r['info_hash'])]
+                if cached_all:
+                    # A release whose only copy in the account TorBox expired
+                    # (or reported missing) can't be re-added as a duplicate
+                    # and never reaches the library: try the next cached one.
+                    for cached in cached_all:
+                        # season_cls is empty for non-season targets, so this
+                        # collapses to ep_str everywhere else.
+                        add_ep = (f"S{season:02d}"
+                                  if season_cls.get(cached['info_hash']) == 'pack'
+                                  else ep_str)
+                        try:
+                            result = _search.add_to_debrid(
+                                cached['info_hash'],
+                                title=cached.get('title') or media_title or '',
+                                media_title=media_title,
+                                episode=add_ep,
+                                service='torbox',
+                                api_key=tb_key,
+                                cause='wanted_tb_recovered',
+                                source='library',
+                                expect=_wanted_expect(media_type, season, episode,
+                                                      season_cls.get(cached['info_hash']),
+                                                      key=key),
+                            )
+                        except Exception as e:
+                            logger.error(
+                                f"[library] Wanted→TB recovery add failed for "
+                                f"{media_title!r}: {type(e).__name__}")
+                            result = {}
+                        if not result.get('dead_copy'):
+                            break
+                        logger.info(
+                            f"[library] Wanted→TB: {media_title!r} {add_ep} — "
+                            f"{(cached.get('title') or '')[:80]!r} is only an "
+                            f"expired copy in the TB account"
+                            + ("" if cached is cached_all[-1]
+                               else "; trying the next cached release"))
                     # Cool the title down regardless of outcome: a success
                     # is added (no need to re-add), a duplicate is already
                     # present, and a transient failure shouldn't be retried
@@ -7150,6 +7363,12 @@ class LibraryScanner:
                     if result.get('success'):
                         tb_added += 1
                         self._wanted_tb_last_add = time.monotonic()
+                    elif result.get('dead_copy'):
+                        logger.warning(
+                            f"[library] Wanted recovery target {media_title!r}"
+                            f" {add_ep}: every TB-cached release is only an"
+                            f" expired copy in the TB account — remove those"
+                            f" torrents from TorBox to let it add a fresh one")
                     elif result.get('duplicate'):
                         # The account already holds a release covering this
                         # target, yet the target is still "wanted" — the
@@ -10209,6 +10428,8 @@ class LibraryScanner:
                     folders[folder_name]['season_files'].setdefault(parts[1], []).append(
                         (parts[2], entry['size'], mount_path)
                     )
+                else:
+                    _note_deep_media(folders[folder_name], parts[1:])
 
             cat_has_files = any(
                 contents['files'] or contents['season_files']
@@ -10362,16 +10583,24 @@ class LibraryScanner:
         """Extract episodes from WebDAV folder contents.
 
         Mirrors _collect_episodes() logic but works on pre-parsed WebDAV data
-        instead of os.scandir. `folder_name` is the release folder basename
+        instead of os.scandir, same-show subfolders and their blocking rules
+        included (``_same_show_subdir_episodes``; ``deep_media`` is the
+        bucket's flag for video nested too deep to bucket). `folder_name` is the release folder basename
         so each episode can be traced back to the torrent it came from (used
         by the per-episode block action to blocklist the source release).
         """
         episodes = {}
 
         # Check season subdirectories
+        same_show = []
+        foreign = bool(contents.get('deep_media'))
         for season_dir, files in contents.get('season_files', {}).items():
             season_match = _match_season_dir(season_dir)
             if not season_match:
+                if _same_show_subdir(season_dir, folder_name):
+                    same_show.append(files)
+                elif _foreign_subdir(season_dir, files):
+                    foreign = True
                 continue
             season_num = int(season_match.group(1))
             for fname, fsize, fpath in files:
@@ -10394,6 +10623,9 @@ class LibraryScanner:
                     key = (int(ep_match.group(1)), int(ep_match.group(2)))
                     episodes[key] = {'file': fname, 'path': fpath, 'size_bytes': fsize, 'folder': folder_name}
 
+        if not foreign:
+            for key, info in _same_show_subdir_episodes(same_show, folder_name).items():
+                episodes.setdefault(key, info)
         return episodes
 
     def _scan_torbox_via_api(self, tb_mount):
@@ -10469,12 +10701,21 @@ class LibraryScanner:
         def _folder_path(folder_name):
             fast = fast_folders.get(folder_name)
             return os.path.join(fast_mount, fast) if fast else os.path.join(tb_mount, folder_name)
+        dead_rows = 0
         for t in torrents:
             # list_torbox_torrents normalizes its output, but guard defensively
             # so one malformed entry degrades to a skip rather than raising and
             # aborting the whole scan (which would lose all genuinely-new TB
             # content for the cycle by tripping the last-good fallback).
             if not isinstance(t, dict):
+                continue
+            # Finished but no longer present = TorBox expired it or it was
+            # reported missing: still in mylist, gone from the mount.  Indexed,
+            # its files could outrank a live copy of the same episode (a dead
+            # season-sized torrent beats a live pack) and never link.  A row
+            # still caching (not finished) stays: it lands on the mount soon.
+            if t.get('download_finished') is True and t.get('download_present') is False:
+                dead_rows += 1
                 continue
             created = _parse_tb_timestamp(t.get('created_at'))
             files = t.get('files')
@@ -10530,8 +10771,28 @@ class LibraryScanner:
                     bucket['season_files'].setdefault(subparts[0], []).append(
                         (subparts[1], size, synth_path)
                     )
-                # Deeper nesting is ignored — mirrors _webdav_scan_mount,
-                # which only buckets 2- and 3-level paths.
+                else:
+                    # Deeper nesting isn't bucketed — mirrors
+                    # _webdav_scan_mount, which only buckets 2- and 3-level
+                    # paths — but is remembered (_note_deep_media).
+                    _note_deep_media(bucket, subparts)
+
+        if dead_rows:
+            finished_rows = sum(1 for t in torrents if isinstance(t, dict)
+                                and t.get('download_finished') is True)
+            # A handful of expired torrents is normal (prod: 24 of 1,633).
+            # Most of the account at once is a TorBox reply to distrust, not
+            # a mass expiry: keep the last good listing rather than send
+            # every TorBox title to Wanted.
+            if dead_rows > _TB_DEAD_ROWS_TRUST_FLOOR and dead_rows * 2 > finished_rows:
+                logger.warning(
+                    f"[library] TB mylist says {dead_rows} of {finished_rows} finished "
+                    f"torrents are no longer present; treating the TB scan as "
+                    f"incomplete (will fall back to last-good)")
+                self._last_scan_mount_truncated = True
+                return [], []
+            logger.info(f"[library] TB scan: left out {dead_rows} torrent(s) TorBox "
+                        f"no longer holds (expired or reported missing)")
 
         show_groups = {}
         movie_groups = {}

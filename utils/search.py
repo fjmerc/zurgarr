@@ -919,7 +919,9 @@ def _existing_hashes(service, api_key, force_refresh=False):
 
 def remember_added_hash(service, info_hash):
     """Update the dedup cache after a successful add so back-to-back duplicates
-    are caught without waiting for TTL refresh."""
+    are caught without waiting for TTL refresh.  (``_existing_ids_cache`` isn't
+    touched: a just-added hash is neither ready nor dead there, which reads
+    as "not there" — the same answer it gives until the next listing.)"""
     if not service or not info_hash:
         return
     h = info_hash.strip().lower()
@@ -1134,7 +1136,9 @@ _READY_STATES = {
 # free-form, so AD goes by its numeric statusCode: 0-3 in progress, 4 ready,
 # 5 and up an error (upload failed, not downloaded in 20 min, no peer...).
 _DEAD_STATES = {
-    'torbox': {'expired', 'error', 'failed'},
+    # "reported missing": TorBox lost the files (finished, no longer present,
+    # gone from the mount) — as dead as "expired".
+    'torbox': {'expired', 'reported missing', 'error', 'failed'},
     'realdebrid': {'magnet_error', 'error', 'virus', 'dead'},
     'alldebrid': set(),
 }
@@ -1165,20 +1169,10 @@ def _existing_ids_rows(service, api_key):
     return None
 
 
-def find_existing_torrent_id(service, api_key, info_hash):
-    """Id of a usable copy of the torrent with *info_hash* already in the
-    *service* account; ``False`` when the account was listed and every copy
-    is dead (``_DEAD_STATES``: expired, errored); ``None`` when it isn't
-    there, is still in progress, or can't be listed.  Used by the blackhole to hand a re-dropped
-    duplicate to its normal monitor instead of discarding the arr's grab
-    (and, on ``False``, to report the grab failed).
-
-    The account listing is cached for ``_EXISTING_HASHES_TTL`` so a burst
-    of duplicate drops lists it once, not once per drop.
-    """
-    want = _coerce_hash(info_hash)
-    if not want or not api_key or service not in _READY_STATES:
-        return None
+def _existing_ids_state(service, api_key):
+    """``(ids, unusable)`` for the *service* account: usable copies by hash
+    and hashes whose every copy is dead (``_DEAD_STATES``), cached for
+    ``_EXISTING_HASHES_TTL``; None when the account can't be listed."""
     now = time.time()
     with _existing_hashes_lock:
         cached = _existing_ids_cache.get(service)
@@ -1215,6 +1209,45 @@ def find_existing_torrent_id(service, api_key, info_hash):
         unusable = dead - alive - set(ids)
         with _existing_hashes_lock:
             _existing_ids_cache[service] = (now, api_key, ids, unusable)
+            # Same account listing as _existing_hashes: prime its cache so a
+            # caller asking both (_delivered_hashes) lists the account once.
+            hashes_cached = _existing_hashes_cache.get(service)
+            if not hashes_cached or (now - hashes_cached[0]) >= _EXISTING_HASHES_TTL:
+                _existing_hashes_cache[service] = (now, dead | alive | set(ids))
+    return ids, unusable
+
+
+def dead_only_hashes(service, api_key):
+    """Hashes in the *service* account whose every copy is dead (TorBox
+    expired / reported missing, RD magnet_error...): listed, but nothing to
+    play.  Empty when the account can't be listed or the service has no
+    known states (callers then keep their old, listing-only view)."""
+    if not api_key or service not in _READY_STATES:
+        return set()
+    state = _existing_ids_state(service, api_key)
+    return set(state[1]) if state else set()
+
+
+def find_existing_torrent_id(service, api_key, info_hash):
+    """Id of a usable copy of the torrent with *info_hash* already in the
+    *service* account; ``False`` when the account was listed and every copy
+    is dead (``_DEAD_STATES``: expired, reported missing, errored); ``None``
+    when it isn't there, is still in progress, or can't be listed.  Used by
+    the blackhole to hand a re-dropped duplicate to its normal monitor
+    instead of discarding the arr's grab (and, on ``False``, to report the
+    grab failed).
+
+    The account listing is cached for ``_EXISTING_HASHES_TTL``
+    (``_existing_ids_state``) so a burst of duplicate drops lists it once,
+    not once per drop.
+    """
+    want = _coerce_hash(info_hash)
+    if not want or not api_key or service not in _READY_STATES:
+        return None
+    state = _existing_ids_state(service, api_key)
+    if state is None:
+        return None
+    ids, unusable = state
     if want in ids:
         return ids[want]
     return False if want in unusable else None
@@ -1227,7 +1260,9 @@ def list_torbox_torrents(api_key, timeout=_MYLIST_TIMEOUT):
     can enumerate TorBox content without walking the throttled FUSE mount
     (the source of the rclone 429 storms).  Each returned dict carries the
     release-folder ``name`` (matches the rclone mount folder) and a ``files``
-    list whose ``name`` is the full relative path *including* that folder.
+    list whose ``name`` is the full relative path *including* that folder,
+    plus TorBox's ``download_finished`` / ``download_present`` flags when
+    the row has them.
 
     Returns a ``list[dict]`` on success or ``None`` when the listing can't be
     trusted (any failed page included), so the caller can distinguish "TB
@@ -1263,13 +1298,20 @@ def list_torbox_torrents(api_key, timeout=_MYLIST_TIMEOUT):
                     'short_name': short if isinstance(short, str) else os.path.basename(fname),
                     'size': size,
                 })
-        out.append({
+        row = {
             'name': name,
             'hash': _coerce_hash(entry.get('hash')),
             'id': entry.get('id'),
             'files': files,
             'created_at': entry.get('created_at'),
-        })
+        }
+        # TorBox keeps expired / "reported missing" torrents listed
+        # (finished, no longer present) while its mount drops them; the
+        # scanner needs both flags to leave those out.
+        for flag in ('download_finished', 'download_present'):
+            if isinstance(entry.get(flag), bool):
+                row[flag] = entry[flag]
+        out.append(row)
     return out
 
 
@@ -1491,6 +1533,16 @@ def add_to_debrid(info_hash, title='', media_title=None, episode=None,
         existing = _existing_hashes(service, api_key)
         confirmed_new = existing is not None and lowered not in existing
         if existing is not None and lowered in existing:
+            if lowered in dead_only_hashes(service, api_key):
+                # The account lists it but the provider expired it (or
+                # reported it missing): nothing plays, so it isn't a
+                # duplicate to stand behind — and re-adding a hash the
+                # account still lists is untested, so don't.
+                logger.info(f"[search] Skipping add: {title or lowered[:16]} is only "
+                            f"an expired copy in the {service} account")
+                return {'success': False, 'torrent_id': '', 'service': service,
+                        'error': 'Only an expired copy is in the debrid account',
+                        'dead_copy': True}
             logger.info(f"[search] Skipping add: {title or lowered[:16]} already in {service} account")
             return {'success': False, 'torrent_id': '', 'service': service,
                     'error': 'Already in debrid account', 'duplicate': True}

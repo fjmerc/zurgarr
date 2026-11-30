@@ -286,6 +286,17 @@ triggered manually from the System page ("Run sweep now" on the quota
 card). Real-Debrid does not publish per-torrent expiry, so only account
 expiry and storage totals can be shown for RD.
 
+An expired torrent (and one TorBox marks "reported missing") stays in
+your TorBox account list with nothing behind it. Zurgarr leaves it out
+of the library, and Wanted recovery fetches the title from another
+cached release. It won't add that same release again while the dead
+copy is listed: the log says `... is only an expired copy in the TB
+account` and moves on, and when every cached release is a dead copy it
+warns `every TB-cached release is only an expired copy`. Delete those
+torrents in TorBox's web UI to let it add a fresh copy. A Sonarr/Radarr
+grab of a release whose only copy is dead is reported back as failed,
+so the arr blocklists it and picks another one.
+
 ## Docker Desktop: mount propagation error
 
 Docker Desktop doesn't support the `rshared` mount propagation rclone

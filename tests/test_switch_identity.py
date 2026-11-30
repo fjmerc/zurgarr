@@ -294,3 +294,48 @@ class TestReplaceLocalWithSymlinksGuard:
         result = self._switch(local_root, rd, local, debrid)
         assert result['switched'] == 1, result
         assert os.readlink(local) == '/mnt/debrid/movies/Lucky.2017.1080p.BluRay/Lucky.2017.mkv'
+
+
+class TestSameShowSubfolderIdentity:
+    """A file in a same-show subfolder is judged by that folder's name too:
+    a "(1978) + (2004)" pack reads as the 1978 show while its
+    "(2004) S01" folder holds the other one."""
+
+    PACK = '/data/torbox/Battlestar Galactica (1978) + (2004) Complete Series 1080p'
+
+    def _bsg(self, arr):
+        arr['sonarr'] = SONARR + [
+            {'title': 'Battlestar Galactica', 'year': 1978, 'tmdbId': 501,
+             'path': '/data/media/tv/Battlestar Galactica (1978)'},
+            {'title': 'Battlestar Galactica (2003)', 'year': 2004, 'tmdbId': 1972,
+             'path': '/data/media/tv/Battlestar Galactica (2003)'},
+        ]
+
+    def test_other_years_subfolder_refused(self, arr):
+        self._bsg(arr)
+        ok, why = _verify(
+            '/local_media/tv/Battlestar Galactica (1978)/Season 01/BSG S01E01.mkv',
+            f'{self.PACK}/Battlestar Galactica (2004) S01/Battlestar.Galactica.2004.S01E01.mkv',
+            'show')
+        assert ok is False
+        assert '2004' in why
+
+    def test_own_years_subfolder_accepted(self, arr):
+        self._bsg(arr)
+        ok, why = _verify(
+            '/local_media/tv/Battlestar Galactica (1978)/Season 01/BSG S01E01.mkv',
+            f'{self.PACK}/Battlestar Galactica (1978) S01/Battlestar Galactica (1978) - S01E01.mkv',
+            'show')
+        assert ok is True, why
+
+    def test_subfolder_checked_even_when_the_climb_passes(self, arr, monkeypatch):
+        """Belt and braces: should the climb ever accept the other show's
+        folder, the identity check still refuses on that folder's year."""
+        self._bsg(arr)
+        monkeypatch.setattr(library, '_same_show_subdir', lambda *a, **k: True)
+        ok, why = _verify(
+            '/local_media/tv/Battlestar Galactica (1978)/Season 01/BSG S01E01.mkv',
+            f'{self.PACK}/Battlestar Galactica (2004) S01/Battlestar.Galactica.2004.S01E01.mkv',
+            'show')
+        assert ok is False
+        assert '2004' in why

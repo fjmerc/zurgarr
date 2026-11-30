@@ -458,6 +458,11 @@ class TestSearchSortAndFilter:
 class TestAddToDebrid:
 
     @pytest.fixture(autouse=True)
+    def _no_dead_copies(self, monkeypatch):
+        """The dead-copy lookup lists the account; keep it offline."""
+        monkeypatch.setattr('utils.search.dead_only_hashes', lambda *a, **kw: set())
+
+    @pytest.fixture(autouse=True)
     def _stub_dedup_probe(self, monkeypatch):
         """Stub the debrid-account list call so the dedup gate never makes a
         real HTTP request.  Each test that needs to exercise dedup can still
@@ -1351,6 +1356,75 @@ class TestCacheServiceSelection:
         assert args[0] == ['b' * 40, 'c' * 40, 'a' * 40]
 
 
+class TestDeadCopies:
+    """A torrent TorBox expired or reported missing stays in its account
+    list with nothing to play: it is no copy to stand behind."""
+
+    def _rows(self, state, h='a' * 40):
+        return [{'hash': h, 'id': 9, 'download_state': state}]
+
+    @pytest.fixture(autouse=True)
+    def _fresh_cache(self, monkeypatch):
+        import utils.search as search
+        monkeypatch.setattr(search, '_existing_ids_cache', {})
+        monkeypatch.setattr(search, '_existing_hashes_cache', {})   # primed by listings
+
+    @pytest.mark.parametrize('state', ['expired', 'reported missing'])
+    def test_dead_states(self, state, monkeypatch):
+        import utils.search as search
+        monkeypatch.setattr(search, '_existing_ids_rows', lambda svc, key: self._rows(state))
+        assert search.find_existing_torrent_id('torbox', 'k', 'a' * 40) is False
+        assert search.dead_only_hashes('torbox', 'k') == {'a' * 40}
+
+    def test_live_copy_beside_a_dead_one_is_not_dead(self, monkeypatch):
+        import utils.search as search
+        rows = self._rows('expired') + [{'hash': 'a' * 40, 'id': 10, 'download_state': 'cached'}]
+        monkeypatch.setattr(search, '_existing_ids_rows', lambda svc, key: rows)
+        assert search.dead_only_hashes('torbox', 'k') == set()
+        assert search.find_existing_torrent_id('torbox', 'k', 'a' * 40) == '10'
+
+    def test_realdebrid_magnet_error_is_dead(self, monkeypatch):
+        import utils.search as search
+        monkeypatch.setattr(search, '_existing_ids_rows',
+                            lambda svc, key: [{'hash': 'a' * 40, 'id': 'X', 'status': 'magnet_error'}])
+        assert search.dead_only_hashes('realdebrid', 'k') == {'a' * 40}
+
+    @pytest.mark.parametrize('code, dead', [(5, True), (11, True), (3, False), (4, False)])
+    def test_alldebrid_status_codes(self, code, dead, monkeypatch):
+        import utils.search as search
+        monkeypatch.setattr(search, '_existing_ids_rows', lambda svc, key: [
+            {'hash': 'a' * 40, 'id': 1, 'status': 'whatever', 'statusCode': code}])
+        assert (search.dead_only_hashes('alldebrid', 'k') == {'a' * 40}) is dead
+
+    def test_listing_primes_the_dedup_cache(self, monkeypatch):
+        """One account listing serves both lookups (_delivered_hashes asks both)."""
+        import utils.search as search
+        monkeypatch.setattr(search, '_existing_hashes_cache', {})
+        monkeypatch.setattr(search, '_existing_ids_rows',
+                            lambda svc, key: self._rows('expired') + [
+                                {'hash': 'c' * 40, 'id': 2, 'download_state': 'cached'}])
+        search.dead_only_hashes('torbox', 'k')
+        monkeypatch.setattr(search, '_existing_hashes_tb',
+                            lambda key: pytest.fail('listed the account a second time'))
+        assert search._existing_hashes('torbox', 'k') == {'a' * 40, 'c' * 40}
+
+    def test_unlisted_account_reads_as_no_dead_copies(self, monkeypatch):
+        import utils.search as search
+        monkeypatch.setattr(search, '_existing_ids_rows', lambda svc, key: None)
+        assert search.dead_only_hashes('torbox', 'k') == set()
+
+    @patch('utils.search._add_to_tb')
+    def test_add_of_a_dead_copy_is_not_a_duplicate(self, mock_add, monkeypatch):
+        import utils.search as search
+        monkeypatch.setattr(search, '_existing_hashes', lambda *a, **kw: {'a' * 40})
+        monkeypatch.setattr(search, '_existing_ids_rows',
+                            lambda svc, key: self._rows('reported missing'))
+        r = add_to_debrid('a' * 40, service='torbox', api_key='k')
+        assert r['success'] is False
+        assert r.get('dead_copy') is True and not r.get('duplicate')
+        mock_add.assert_not_called()
+
+
 class TestAddToDebridErrorRedaction:
 
     @patch('utils.search._add_to_rd')
@@ -1379,6 +1453,11 @@ class TestAddToDebridErrorRedaction:
 class TestAddToDebridDedup:
     """Guards for the pre-add dedup probe — hashes already on the account
     must not be re-submitted."""
+
+    @pytest.fixture(autouse=True)
+    def _no_dead_copies(self, monkeypatch):
+        """The dead-copy lookup lists the account; keep it offline."""
+        monkeypatch.setattr('utils.search.dead_only_hashes', lambda *a, **kw: set())
 
     @patch('utils.search._urllib_post')
     @patch('utils.search._existing_hashes')
@@ -1637,6 +1716,8 @@ class TestExistingHashesHelpers:
                         'hash': 'A' * 40,
                         'id': 7,
                         'created_at': '2024-01-15T12:00:00Z',
+                        'download_finished': True,
+                        'download_present': False,
                         'files': [
                             {'name': 'Some.Movie.2021.1080p/movie.mkv',
                              'short_name': 'movie.mkv', 'size': 1234},
@@ -1650,9 +1731,22 @@ class TestExistingHashesHelpers:
             'hash': 'a' * 40,
             'id': 7,
             'created_at': '2024-01-15T12:00:00Z',
+            'download_finished': True,
+            'download_present': False,
             'files': [{'name': 'Some.Movie.2021.1080p/movie.mkv',
                        'short_name': 'movie.mkv', 'size': 1234}],
         }]
+
+    def test_list_torbox_torrents_drops_non_bool_flags(self):
+        """Only real booleans pass through: a "false" string must not read
+        as a dead torrent downstream (the scan skips on ``is False``)."""
+        from utils.search import list_torbox_torrents
+        with patch('utils.search._urllib_get') as mock_get:
+            mock_get.return_value = {'success': True, 'data': [
+                {'name': 'X', 'id': 1, 'download_finished': 'true', 'download_present': 0,
+                 'files': []}]}
+            out = list_torbox_torrents('key')
+        assert 'download_finished' not in out[0] and 'download_present' not in out[0]
 
     def test_list_torbox_torrents_failure_returns_none(self):
         from utils.search import list_torbox_torrents
