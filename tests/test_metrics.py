@@ -257,7 +257,8 @@ class TestDebridQuotaGauges:
         assert 'zurgarr_debrid_account_days_remaining{provider="torbox"} 12' in out
         assert 'zurgarr_debrid_storage_bytes{provider="torbox"} 30' in out
         assert 'zurgarr_debrid_torrents{provider="torbox"} 2' in out
-        assert 'zurgarr_debrid_torrents_near_expiry{provider="torbox"} 1' in out
+        # Per-torrent expiry predicted nothing; the gauge is gone.
+        assert 'zurgarr_debrid_torrents_near_expiry' not in out
 
     def test_absent_before_first_sweep(self):
         out = MetricsRegistry().format_metrics()

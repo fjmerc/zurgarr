@@ -526,3 +526,23 @@ def test_wanted_wrong_content_names_the_reason():
     assert format_event(_ev('wanted_wrong_content'))['short'] == 'Rejected — not what was wanted'
     from utils.activity_format import FORMATTER_JS
     assert 'wanted_wrong_content:' in FORMATTER_JS
+
+
+@pytest.mark.parametrize('cause, text', [
+    ('gap_fill_search', 'Sonarr search — missing from the library (gap-fill)'),
+    ('incomplete_release_research', 'Sonarr search — a release lacked episodes it claimed'),
+])
+def test_search_causes_read_why(cause, text):
+    ev = {'id': 't', 'ts': '2026', 'type': 'search_triggered', 'title': 'Sonarr episodes [1]',
+          'source': 'arr', 'meta': {'cause': cause, 'arr_service': 'sonarr'}}
+    assert format_event(ev)['short'] == text
+
+
+def test_every_python_formatter_is_mirrored_in_js():
+    """The UI renders with FORMATTER_JS; a cause with only a Python
+    formatter would show its raw detail string in the browser."""
+    import re
+    from utils.activity_format import FORMATTER_JS, _CAUSE_FORMATTERS
+    missing = [k for k in _CAUSE_FORMATTERS
+               if not re.search(r'(^|[\s{,])' + re.escape(k) + r'\s*:', FORMATTER_JS, re.M)]
+    assert not missing, f'causes without a FORMATTER_JS entry: {missing}'

@@ -2474,10 +2474,12 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                             'error': 'season and episodes must be integers'
                         }))
                         return
-                    result = client.ensure_and_search(title, tmdb_id, season, episodes, prefer_debrid=prefer_debrid)
+                    result = client.ensure_and_search(title, tmdb_id, season, episodes, prefer_debrid=prefer_debrid,
+                                                      cause='user_triggered_search')
 
                 elif service_name == 'radarr':
-                    result = client.ensure_and_search(title, tmdb_id, prefer_debrid=prefer_debrid)
+                    result = client.ensure_and_search(title, tmdb_id, prefer_debrid=prefer_debrid,
+                                                      cause='user_triggered_search')
 
                 elif service_name == 'overseerr':
                     if media_type == 'show':
@@ -2565,13 +2567,15 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                     except (ValueError, TypeError):
                         self._send_json_response(400, json.dumps({'error': 'season and episodes must be integers'}))
                         return
-                    result = client.ensure_and_search(title, tmdb_id, season, episodes, prefer_debrid=False)
+                    result = client.ensure_and_search(title, tmdb_id, season, episodes, prefer_debrid=False,
+                                                      cause='user_triggered_search')
                     if result.get('status') in ('sent', 'pending'):
                         pending_eps = [{'season': season, 'episode': e} for e in episodes]
                         set_pending(norm, pending_eps, 'to-local-fallback')
                         fallback_triggered = True
                 elif service_name == 'radarr':
-                    result = client.ensure_and_search(title, tmdb_id, prefer_debrid=False)
+                    result = client.ensure_and_search(title, tmdb_id, prefer_debrid=False,
+                                                      cause='user_triggered_search')
                     if result.get('status') in ('sent', 'pending'):
                         set_pending(norm, [{'season': 0, 'episode': 0}], 'to-local-fallback')
                         fallback_triggered = True

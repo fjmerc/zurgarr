@@ -69,8 +69,9 @@ def _count_wanted(data):
     diluted by titles that don't exist yet.
 
     Wanted movies are the Radarr ghost entries (``missing=True`` /
-    ``source='wanted'``); we skip any stamped ``is_available=False`` (Radarr
-    hasn't reached the movie's minimum-availability date). Entries without
+    ``source='wanted'``); we skip any stamped ``is_available=False`` (not
+    out yet: before Radarr's minimum availability, or still announced —
+    ``library._radarr_movie_out``). Entries without
     the flag (legacy snapshots, non-Radarr libraries) count as before.
 
     Wanted episodes come from the pre-computed ``missing_episodes`` per show.

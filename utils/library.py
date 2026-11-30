@@ -2855,6 +2855,42 @@ def _strip_ghost_duplicates(movies):
     ]
 
 
+# Radarr movie statuses before any release exists.
+_RADARR_UNRELEASED_STATUSES = frozenset({'tba', 'announced'})
+
+
+def _radarr_movie_out(rm):
+    """Whether a Radarr movie can have real releases yet: Radarr's
+    ``isAvailable``, and — when Radarr's status still reads "announced" —
+    some evidence it is out after all.  ``isAvailable`` alone is True for an
+    announced film whose minimum availability is "announced" (prod: Dune:
+    Part Three weeks before its cinema date, Fast Forever two years out),
+    which sent Wanted recovery searching and the Stuck list flagging
+    "Torrentio has no releases" for films that aren't out.
+
+    Fails open, since "not out" hides a film from Wanted recovery and the
+    Stuck list: Radarr stores status at metadata refresh (a cinema date
+    passed since reads "announced" for up to a day), and a film TMDB has
+    no dates for stays "announced" for good — so a date already passed, or
+    no dates at all with a year behind us, counts as out."""
+    if not rm.get('isAvailable'):
+        return False
+    if rm.get('status') not in _RADARR_UNRELEASED_STATUSES:
+        return True
+    now = time.time()
+    dates = [_iso_epoch(rm.get(k)) if rm.get(k) else None
+             for k in ('inCinemas', 'digitalRelease', 'physicalRelease')]
+    if any(d is not None and d <= now for d in dates):
+        return True
+    if all(d is None for d in dates):
+        try:
+            year = int(rm.get('year') or 0)
+        except (TypeError, ValueError):
+            year = 0
+        return 0 < year < datetime.now(timezone.utc).year
+    return False
+
+
 def _apply_radarr_wanted_movies(movies, pending=None, degraded=None):
     """Inject Radarr-monitored movies with no file into the movie list as
     "ghost" entries so they surface in the Wanted view.
@@ -2870,7 +2906,8 @@ def _apply_radarr_wanted_movies(movies, pending=None, degraded=None):
 
         {'title', 'year', 'source': 'wanted', 'size_bytes': 0,
          'path': '', 'missing': True, 'imdb_id': <str, when Radarr has one>,
-         '_radarr_id': <int>, '_radarr_tmdb_id': <int>}
+         'is_available': <bool, see _radarr_movie_out>,
+         '_radarr_id': <int>, '_radarr_tmdb_id': <int>, ...}
 
     Source is set to a new ``'wanted'`` label that is intentionally
     outside the ``('local', 'debrid', 'both')`` set used by everywhere
@@ -2988,11 +3025,13 @@ def _apply_radarr_wanted_movies(movies, pending=None, degraded=None):
             'size_bytes': 0,
             'path': '',
             'missing': True,
-            # Radarr's computed "has reached minimum availability" flag.
-            # Stamped so the recovery metric can exclude announced/unreleased
-            # titles from its denominator; the Wanted UI view ignores it and
-            # still shows every monitored-but-missing movie.
-            'is_available': bool(rm.get('isAvailable')),
+            # Radarr's "has reached minimum availability" flag, and never
+            # for a film still announced (_radarr_movie_out).  Stamped so the
+            # recovery metric excludes unreleased titles from its
+            # denominator, Wanted recovery doesn't search them and the Stuck
+            # list doesn't flag them; the Wanted UI view ignores it and still
+            # shows every monitored-but-missing movie.
+            'is_available': _radarr_movie_out(rm),
             '_radarr_id': rm.get('id'),
             # Radarr's other year for the film (its premiere year when the
             # main one is the wide release) — releases are often named by it.
@@ -6284,6 +6323,7 @@ class LibraryScanner:
                 if gap_fill_on:
                     for sn, en in self._compute_missing_episodes(show):
                         candidates.add((sn, en))
+                missing_anywhere = set(candidates)
                 if route is True:
                     for sd in show.get('season_data', []):
                         for ep in sd.get('episodes', []):
@@ -6348,11 +6388,18 @@ class LibraryScanner:
                         )
                         capped_count += 1
                         continue
+                    # Why this search: an episode missing everywhere is a gap;
+                    # one held only locally is searched for a debrid copy
+                    # because the show is prefer-debrid.
+                    search_cause = ('gap_fill_search'
+                                    if all((sn, en) in missing_anywhere for en in ep_nums)
+                                    else 'preference_enforce_search')
                     try:
                         result = show_client.ensure_and_search(
                             show['title'], show_tmdb_id, sn, ep_nums,
                             prefer_debrid=route, respect_monitored=respect_mon,
                             skip_has_file=route is not True, add_missing=False,
+                            cause=search_cause,
                         )
                         status = result.get('status', '')
                         if status in ('sent', 'pending'):
@@ -6513,6 +6560,10 @@ class LibraryScanner:
                         movie['title'], movie_tmdb_id, prefer_debrid=route,
                         respect_monitored=respect_mon,
                         skip_has_file=route is not True, add_missing=False,
+                        # Missing everywhere is a gap; otherwise prefer-debrid
+                        # is asking for a debrid copy of a local film.
+                        cause=('gap_fill_search' if src not in ('local',)
+                               else 'preference_enforce_search'),
                     )
                     status = result.get('status', '')
                     if status in ('sent', 'pending'):

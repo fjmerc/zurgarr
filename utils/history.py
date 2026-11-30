@@ -110,6 +110,12 @@ CAUSE_ROUTING_AUDIT_RETRY = 'routing_audit_retry'
 CAUSE_STALE_GRAB_RETRY = 'stale_grab_retry'
 CAUSE_SYMLINK_REPAIR_RESEARCH = 'symlink_repair_research'
 CAUSE_PREFERENCE_ENFORCE_SEARCH = 'preference_enforce_search'
+# The library scan's gap-fill asked Sonarr/Radarr for episodes / a movie
+# missing from both debrid and local (TMDB aired list vs. the library).
+CAUSE_GAP_FILL_SEARCH = 'gap_fill_search'
+# The blackhole's completeness audit: a release delivered fewer episodes
+# than its name claimed, so Sonarr is asked for the rest.
+CAUSE_INCOMPLETE_RELEASE_RESEARCH = 'incomplete_release_research'
 CAUSE_LOCAL_FALLBACK_GRAB = 'local_fallback_grab'
 
 # Management

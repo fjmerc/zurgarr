@@ -692,6 +692,24 @@ class TestCollect:
         payload = stuck.collect(force=True)
         assert payload['items'] == []
 
+    def test_unreleased_film_is_not_stuck(self, stores, monkeypatch):
+        """Dune: Part Three weeks before its cinema date: a "no releases"
+        memo from before it was stamped unreleased doesn't list it."""
+        sc = _FakeScanner(data={
+            'movies': [
+                {'title': 'Dune: Part Three', 'source': 'wanted',
+                 'imdb_id': 'tt1111111', 'is_available': False},
+                {'title': 'Out Now', 'source': 'wanted',
+                 'imdb_id': 'tt2222222', 'is_available': True},
+            ],
+            'shows': [],
+        }, memos={'no_results': {'tt1111111': 60.0, 'tt2222222': 60.0},
+                  'rd_miss': {}, 'tb_cooldown': {}})
+        import utils.library
+        monkeypatch.setattr(utils.library, 'get_scanner', lambda: sc)
+        payload = stuck.collect(force=True)
+        assert [i['title'] for i in payload['items']] == ['Out Now']
+
     def test_sorted_by_attempts_then_age(self, stores, monkeypatch):
         sc = _FakeScanner(data={
             'movies': [

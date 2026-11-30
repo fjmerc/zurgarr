@@ -3200,6 +3200,7 @@ class BlackholeWatcher:
                 client.ensure_and_search(
                     title, tmdb_id, season, missing,
                     prefer_debrid=True, respect_monitored=True, add_missing=False,
+                    cause='incomplete_release_research',
                 )
         except Exception as e:
             logger.warning(

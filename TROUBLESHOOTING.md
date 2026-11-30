@@ -268,23 +268,13 @@ A show or movie backed by TorBox stops playing, the file has vanished
 from `/data/torbox/`, and its library symlink is broken — nothing in
 the logs except the eventual symlink cleanup/repair.
 
-TorBox deletes stored torrents when they reach their server-side
-expiry date (visible per torrent as `expires_at` in their API — plans
-differ on the window, and inactivity shortens it). Zurgarr's reactive
-paths (`verify_symlinks`, the library scanner) only notice *after* the
-deletion, when the target is already gone.
-
-The **Debrid Quota & Expiry** cards on the System page show, per
-provider, exactly which torrents fall inside the warning window
-(default 7 days, `DEBRID_EXPIRY_WARN_DAYS`), and a
-`debrid_expiry_warning` notification fires when new content enters the
-window (subscribe via `NOTIFICATION_EVENTS`). When you get the warning:
-play or re-download the listed items on TorBox to refresh their
-activity, or accept that the arrs will re-acquire them after expiry.
-The sweep runs every 6 h (`DEBRID_QUOTA_INTERVAL`) and can be
-triggered manually from the System page ("Run sweep now" on the quota
-card). Real-Debrid does not publish per-torrent expiry, so only account
-expiry and storage totals can be shown for RD.
+TorBox expires stored torrents (plans differ on the window, and
+inactivity shortens it): they stay in its list as "expired" with their
+files gone. Zurgarr can't see that coming: TorBox's per-torrent
+`expires_at` date doesn't predict it (only torrents it lists as
+"completed" carry one, set a fixed time after their last update, and
+they routinely outlive it), so zurgarr doesn't show it. What zurgarr
+does once a torrent is gone:
 
 An expired torrent (and one TorBox marks "reported missing") stays in
 your TorBox account list with nothing behind it. Zurgarr leaves it out
