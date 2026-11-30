@@ -23,6 +23,13 @@ RUN \
   pip3 install -r /plex_debrid/requirements.txt && \
   pip3 install -r /requirements.txt
 
+# The commit this image is built from, shown on the status page and in the
+# startup log (.git isn't in the build context).  rebuild scripts pass
+# --build-arg ZURGARR_COMMIT=$(git rev-parse --short HEAD).  After the
+# package layer so a new commit doesn't redo the slow install.
+ARG ZURGARR_COMMIT=unknown
+ENV ZURGARR_COMMIT=${ZURGARR_COMMIT}
+
 HEALTHCHECK --interval=60s --timeout=10s --start-period=120s \
   CMD ["/bin/sh", "-c", "source /venv/bin/activate && python /healthcheck.py"]
 ENTRYPOINT ["/bin/sh", "-c", "source /venv/bin/activate && python /main.py"]

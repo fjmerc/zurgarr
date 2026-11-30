@@ -316,6 +316,7 @@ def test_next_run_continues_where_the_time_budget_stopped(env, monkeypatch):
     assert [d for _s, d in plex.scans] == ['Show 0 (2020)/Season 01', 'Show 1 (2020)/Season 01']
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason='root ignores file permissions')
 def test_unreadable_subfolder_blocks_the_rescan(env, monkeypatch):
     rel = 'Heat (1995)/Heat (1995).mkv'
     _link(env, rel, kind='movies')

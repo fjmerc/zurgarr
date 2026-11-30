@@ -1,7 +1,7 @@
 services:
   zurgarr:
     container_name: zurgarr
-    image: zurgarr:latest  # Build locally: docker build -t zurgarr https://github.com/fjmerc/zurgarr.git
+    image: zurgarr:latest  # Build locally: docker build -t zurgarr --build-arg ZURGARR_COMMIT=$(git ls-remote https://github.com/fjmerc/zurgarr.git HEAD | cut -c1-7) https://github.com/fjmerc/zurgarr.git
     stdin_open: true # docker run -i
     tty: true        # docker run -t
     volumes:

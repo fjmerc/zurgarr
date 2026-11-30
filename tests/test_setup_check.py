@@ -1,6 +1,7 @@
 """Tests for the Status page Setup check."""
 
 import os
+import shutil
 from unittest.mock import patch
 
 import pytest
@@ -222,6 +223,7 @@ def test_recheck_toast_only_when_result_accepted_and_clock_step_back_allowed():
     assert '_scLatest-sc.checked_at<=60' in body and 'return false' in body
 
 
+@pytest.mark.skipif(shutil.which('node') is None, reason='node not installed')
 def test_shared_esc_escapes_quotes():
     import re, subprocess
     from utils import ui_common
@@ -372,6 +374,7 @@ class TestReviewFixes:
         assert 'PD_ENABLED' in f['message'] and '2 more' in f['message'] and f['key'] == 'PD_ENABLED'
         assert 'container environment' in f['message']
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores file permissions')
     def test_dismiss_rejects_non_string_and_survives_unwritable_dir(self, clean, tmp_path):
         clean.setenv('PD_ENABLED', 'true')
         assert sc.dismiss(1) is False

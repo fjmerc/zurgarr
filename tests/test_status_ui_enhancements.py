@@ -5,6 +5,7 @@ Covers: log reader, config viewer, mount history, and restart_service.
 
 import json
 import os
+import shutil
 import time
 import pytest
 from utils.status_server import (
@@ -578,6 +579,7 @@ class TestStatusHandlerClientDisconnect:
 
 
 class TestSystemPageTasks:
+    @pytest.mark.skipif(shutil.which('node') is None, reason='node not installed')
     def test_system_page_tasks_sorted_by_name(self):
         """The task table lists tasks alphabetically, so rows (and their Run
         buttons) stay put while the table refreshes."""
