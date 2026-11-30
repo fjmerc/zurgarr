@@ -226,13 +226,13 @@ def _new_requests_without_grab(kind, client, items, now):
     """Titles added to the arr in the last ``_NEW_REQUEST_WINDOW_S`` (past
     the grace for its own search) that are still wanted and that it grabbed
     nothing for.  None when its grab history can't be read."""
-    from utils.library import _iso_epoch
+    from utils.library import _iso_epoch, _radarr_movie_out
     fresh = []
     for it in items or ():
         if not isinstance(it, dict) or not it.get('monitored'):
             continue
         if kind == 'movie':
-            if it.get('hasFile') or not it.get('isAvailable'):
+            if it.get('hasFile') or not _radarr_movie_out(it):
                 continue
         else:
             stats = it.get('statistics') or {}
@@ -2585,7 +2585,7 @@ def register_all():
             'debrid_quota_poll',
             _debrid_quota_run,
             interval_seconds=_get_interval('DEBRID_QUOTA_INTERVAL'),
-            description='Poll debrid providers for account expiry, storage usage, and near-expiry torrents',
+            description='Poll debrid providers for account expiry and storage usage',
             initial_delay=300,  # 5 min after startup
         )
 

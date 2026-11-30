@@ -268,7 +268,10 @@ def _collect_wanted(records, ledger):
 
     ghosts = []
     for m in data.get('movies') or []:
-        if isinstance(m, dict) and m.get('source') == 'wanted':
+        # A film that isn't out yet isn't stuck (a memo from before it was
+        # stamped unreleased can still name it).
+        if (isinstance(m, dict) and m.get('source') == 'wanted'
+                and m.get('is_available') is not False):
             ghosts.append(('movie', m))
     for s in data.get('shows') or []:
         if isinstance(s, dict) and s.get('source') == 'wanted':

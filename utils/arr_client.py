@@ -39,6 +39,13 @@ _RELEASE_TIMEOUT = 120  # seconds — interactive search queries all indexers sy
 _NOT_FOUND = object()  # sentinel for "looked up, not found" in tag cache
 _tag_creation_lock = threading.Lock()  # prevents duplicate tags from concurrent requests
 
+# Search causes that repeat on a schedule: their search events carry a
+# per-target retry count ("retry #N" on the Activity page).
+_RETRY_COUNTED_CAUSES = frozenset({
+    'routing_audit_retry', 'stale_grab_retry', 'symlink_repair_research',
+    'preference_enforce_search', 'gap_fill_search', 'incomplete_release_research',
+})
+
 
 class ArrUnavailable(Exception):
     """A ``strict=True`` request got no answer from the arr (connection
@@ -1943,8 +1950,7 @@ class SonarrClient(_ArrClientBase):
                 meta['cause'] = cause
             # Track retries per (series, season) when possible; fall back to
             # the episode-id tuple.  Only meaningful for repeat-retry causes.
-            if cause in ('routing_audit_retry', 'stale_grab_retry',
-                         'symlink_repair_research', 'preference_enforce_search'):
+            if cause in _RETRY_COUNTED_CAUSES:
                 key_id = ('episodes', tuple(sorted(episode_ids)))
                 count, first_ts = retry_counter.bump('sonarr', key_id)
                 meta['cycle_n'] = count
@@ -2071,7 +2077,7 @@ class SonarrClient(_ArrClientBase):
 
     def ensure_and_search(self, title, tmdb_id, season_number, episode_numbers,
                           prefer_debrid=None, respect_monitored=False, skip_has_file=False,
-                          add_missing=True):
+                          add_missing=True, cause=None):
         """High-level: ensure series exists in Sonarr, then search for episodes.
 
         Args:
@@ -2091,6 +2097,8 @@ class SonarrClient(_ArrClientBase):
                 returns ``not_in_arr``.  Background scans pass False: what the
                 library found on a debrid is no proof the user wants the show
                 (a same-name show's packs added the wrong series this way).
+            cause: ``CAUSE_*`` slug recorded on the search it triggers, so the
+                Activity page can say why it ran.
 
         Returns dict with status info, or raises on failure.
         """
@@ -2224,7 +2232,7 @@ class SonarrClient(_ArrClientBase):
                     seen_guids.add(result_guid)
             # Search any episodes without files normally
             if no_file_ids:
-                self.search_episodes(no_file_ids, media_title=title)
+                self.search_episodes(no_file_ids, media_title=title, cause=cause)
             if grabbed:
                 return {
                     'status': 'sent',
@@ -2234,7 +2242,7 @@ class SonarrClient(_ArrClientBase):
                 }
             # All interactive grabs failed — no_file_ids already searched above,
             # only re-search has_file episodes as last resort.
-            cmd = self.search_episodes(has_file_ids, media_title=title)
+            cmd = self.search_episodes(has_file_ids, media_title=title, cause=cause)
             return {
                 'status': 'sent',
                 'service': 'sonarr',
@@ -2243,7 +2251,7 @@ class SonarrClient(_ArrClientBase):
             }
 
         # Trigger search
-        cmd = self.search_episodes(target_ids, media_title=title)
+        cmd = self.search_episodes(target_ids, media_title=title, cause=cause)
         if cmd is None:
             return {'status': 'error', 'message': 'Failed to trigger episode search'}
 
@@ -3138,8 +3146,7 @@ class RadarrClient(_ArrClientBase):
             meta = {'arr_service': 'radarr', 'command_id': result.get('id')}
             if cause:
                 meta['cause'] = cause
-            if cause in ('routing_audit_retry', 'stale_grab_retry',
-                         'symlink_repair_research', 'preference_enforce_search'):
+            if cause in _RETRY_COUNTED_CAUSES:
                 count, first_ts = retry_counter.bump('radarr', movie_id)
                 meta['cycle_n'] = count
                 meta['cycle_first_ts'] = first_ts
@@ -3169,7 +3176,7 @@ class RadarrClient(_ArrClientBase):
         return result
 
     def ensure_and_search(self, title, tmdb_id, prefer_debrid=None, respect_monitored=False,
-                          skip_has_file=False, add_missing=True):
+                          skip_has_file=False, add_missing=True, cause=None):
         """High-level: ensure movie exists in Radarr, then trigger search.
 
         Args:
@@ -3184,6 +3191,8 @@ class RadarrClient(_ArrClientBase):
                 an upgrade).  Mirrors the Sonarr flag.
             add_missing: When False, a movie not in Radarr is not added —
                 returns ``not_in_arr`` (background scans; mirrors Sonarr).
+            cause: ``CAUSE_*`` slug recorded on the search it triggers, so the
+                Activity page can say why it ran.
 
         Returns dict with status info.
         """
@@ -3241,7 +3250,7 @@ class RadarrClient(_ArrClientBase):
                     }
                 # Fall through to normal search as last resort
 
-            cmd = self.search_movie(movie_id, media_title=title)
+            cmd = self.search_movie(movie_id, media_title=title, cause=cause)
             if cmd is None:
                 return {'status': 'error', 'message': 'Failed to trigger movie search'}
             return {

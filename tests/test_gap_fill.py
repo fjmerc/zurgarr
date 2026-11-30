@@ -792,3 +792,39 @@ class TestRebootFamilyPendingKey:
         with patch.object(attempt_ledger, 'prune'):
             scanner._clear_resolved_pending([self._dm(2015, [(2, 6)])], [])
         assert 'dark matter' not in lp.get_all_pending()
+
+
+class TestSearchCause:
+    """Each search says why it ran: an episode or film missing everywhere
+    is gap-fill; a local-only one searched for a debrid copy (prefer-debrid)
+    is preference enforcement (prod: two LEGO films searched 48 times each
+    that way showed only "Radarr search")."""
+
+    def test_missing_everywhere_is_gap_fill(self, scanner, mock_sonarr):
+        show = _show('Lucky Hank', [(1, 1)])
+        with _stub_tmdb_episodes([(1, 1), (1, 2)]):
+            with patch('utils.arr_client.get_download_service', return_value=(mock_sonarr, 'sonarr')):
+                with patch('utils.tmdb.search_show', return_value=None):
+                    scanner._search_for_missing_episodes([show], [], {})
+        assert mock_sonarr.ensure_and_search.call_args.kwargs['cause'] == 'gap_fill_search'
+
+    def test_local_only_under_prefer_debrid_is_preference(self, scanner, mock_sonarr):
+        show = {'title': 'Tulsa King', 'year': None,
+                'season_data': [{'number': 1, 'episodes': [{'number': 1, 'source': 'local'}]}]}
+        with _stub_tmdb_episodes([(1, 1)]):
+            with patch('utils.arr_client.get_download_service', return_value=(mock_sonarr, 'sonarr')):
+                with patch('utils.tmdb.search_show', return_value=None):
+                    scanner._search_for_missing_episodes([show], [], {'tulsa king': 'prefer-debrid'})
+        assert mock_sonarr.ensure_and_search.call_args.kwargs['cause'] == 'preference_enforce_search'
+
+    @pytest.mark.parametrize('source, pref, cause', [
+        ('', {}, 'gap_fill_search'),
+        ('', {'dune': 'prefer-debrid'}, 'gap_fill_search'),
+        ('local', {'dune': 'prefer-debrid'}, 'preference_enforce_search'),
+    ])
+    def test_movie_cause(self, scanner, mock_radarr, source, pref, cause):
+        movie = {'title': 'Dune', 'year': 2021, 'source': source}
+        with patch('utils.arr_client.get_download_service', return_value=(mock_radarr, 'radarr')):
+            with patch('utils.tmdb.search_movie', return_value=None):
+                scanner._search_for_missing_episodes([], [movie], pref)
+        assert mock_radarr.ensure_and_search.call_args.kwargs['cause'] == cause

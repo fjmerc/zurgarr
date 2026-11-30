@@ -193,9 +193,9 @@ ENV_SCHEMA = [
             ('DEBRID_HEALTH_AUTO_REMEDIATE', 'Auto-Remediate Blocked Torrents', 'boolean', False,
              'When a probe confirms a torrent is filter-blocked: blocklist the hash, delete the torrent from your RD account, and trigger Sonarr/Radarr to re-search for a replacement. OFF by default because this mutates your debrid account state — review the detected blocks via /api/library or /config/debrid_health.json first, then flip ON. Hard-capped at 100 remediations per sweep so a first-run enable on a large library cannot mass-delete. The hash blocklist prevents re-grabs of the same release (default: OFF).'),
             ('DEBRID_QUOTA_ENABLED', 'Enable Quota / Expiry Dashboard', 'boolean', False,
-             'Periodic per-provider poll of account expiry, storage usage, and per-torrent expiry dates (TorBox exposes these; Real-Debrid/AllDebrid have no per-torrent equivalent). Surfaces cards on the System page and zurgarr_debrid_* Prometheus gauges, and fires a debrid_expiry_warning notification when torrents enter the warning window or an account nears expiry. Read-only — never mutates debrid state (default: ON).'),
+             'Periodic per-provider poll of account expiry and storage usage. Surfaces cards on the System page and zurgarr_debrid_* Prometheus gauges, and fires a debrid_expiry_warning notification when an account nears expiry. Read-only — never mutates debrid state (default: ON).'),
             ('DEBRID_EXPIRY_WARN_DAYS', 'Expiry Warning Window (days)', 'number', False,
-             'Torrents expiring within this many days (and accounts this close to expiration) trigger the warning. Sweep cadence is DEBRID_QUOTA_INTERVAL, default 6h, env-only (default: 7).'),
+             'An account this close to expiration triggers the warning. Sweep cadence is DEBRID_QUOTA_INTERVAL, default 6h, env-only (default: 7).'),
         ],
     },
     {

@@ -1,17 +1,20 @@
 """Debrid quota / expiry dashboard (v1: surface + notify only).
 
 A scheduled sweep polls every configured debrid provider for account
-status (premium / expiration) and the torrent list (count, total bytes,
-and — TorBox only — per-torrent ``expires_at``). The result is cached
-in-memory for the System page (``/api/debrid_quota/summary``) and the
-Prometheus exporter, and a change-gated ``debrid_expiry_warning``
-notification fires when torrents enter the expiry window or an account
-itself nears expiry.
+status (premium / expiration) and the torrent list (count, total bytes).
+The result is cached in-memory for the System page
+(``/api/debrid_quota/summary``) and the Prometheus exporter, and a
+change-gated ``debrid_expiry_warning`` notification fires when an account
+nears expiry.
+
+No per-torrent expiry: TorBox's ``expires_at`` was listed here until
+2026-11-30, when prod showed it predicts nothing — it is "last update +
+24 h / 30 d" on "completed" torrents only, they routinely outlive it, and
+the torrents TorBox really expires carry no date.  (The library scan now
+leaves expired / reported-missing TorBox torrents out instead.)
 
 Deliberately NO auto-remediation here: this module observes and warns
-so the operator (or a future opt-in action pass) can act before a link
-404s. Real-Debrid has no per-torrent expiry field, so RD/AD cards carry
-account + storage only; inventing an age heuristic would be guessing.
+so the operator can renew an account before it lapses.
 
 Env vars (all honoured live, no restart needed — same idiom as
 ``debrid_health``):
@@ -22,7 +25,7 @@ Env vars (all honoured live, no restart needed — same idiom as
 
 import os
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from utils.logger import get_logger
 from utils.notifications import notify
@@ -93,7 +96,7 @@ def _parse_ts(value):
     return dt
 
 
-def _provider_snapshot(service, client, now, warn_days):
+def _provider_snapshot(service, client, now):
     """One provider's dashboard card. Account and storage are probed
     independently so a failure in one doesn't blank the other."""
     card = {
@@ -101,7 +104,6 @@ def _provider_snapshot(service, client, now, warn_days):
         'label': _PROVIDER_LABELS.get(service, service),
         'account': {},
         'storage': {},
-        'near_expiry': [],
     }
 
     try:
@@ -124,20 +126,6 @@ def _provider_snapshot(service, client, now, warn_days):
             'count': len(torrents),
             'bytes': sum(t.get('bytes') or 0 for t in torrents),
         }
-        cutoff = now + timedelta(days=warn_days)
-        near = []
-        for t in torrents:
-            exp_dt = _parse_ts(t.get('expires_at'))
-            if exp_dt is None or exp_dt > cutoff:
-                continue
-            near.append((exp_dt, {
-                'id': t.get('id', ''),
-                'filename': t.get('filename', ''),
-                'expires_at': t.get('expires_at'),
-                'days_left': max(0, (exp_dt - now).days),
-            }))
-        near.sort(key=lambda pair: pair[0])
-        card['near_expiry'] = [item for _, item in near]
     except Exception as e:
         card['storage'] = {'error': type(e).__name__}
         logger.warning(f"[debrid_quota] {service} list_torrents failed: {type(e).__name__}")
@@ -150,15 +138,14 @@ def _warn_items(providers, warn_days, prev_key=frozenset()):
 
     The account entry deliberately omits days_remaining from the key so
     the daily countdown doesn't re-fire a notification every sweep —
-    only membership changes (a torrent entering/leaving the window, an
-    account crossing the threshold) re-notify.
+    only membership changes (an account crossing the threshold)
+    re-notify.
 
-    An errored probe is NOT a membership change: when a provider's list
-    or account call failed this sweep, its previous warn entries are
-    carried forward from ``prev_key`` so a transient API blip can't
-    shrink the set and re-fire a duplicate notification on recovery.
-    Carried entries contribute no body lines (their current state is
-    unknown).
+    An errored probe is NOT a membership change: when a provider's
+    account call failed this sweep, its previous warn entry is carried
+    forward from ``prev_key`` so a transient API blip can't shrink the
+    set and re-fire a duplicate notification on recovery.  Carried
+    entries contribute no body lines (their current state is unknown).
 
     Accounts already past expiration are lapsed, not "expiring in -N
     days" — they never enter the warn set (the summary/UI still carry
@@ -168,20 +155,6 @@ def _warn_items(providers, warn_days, prev_key=frozenset()):
     lines = []
     for card in providers:
         service = card['service']
-        if 'error' in (card.get('storage') or {}):
-            key |= {item for item in prev_key
-                    if item[0] == 'torrent' and item[1] == service}
-        else:
-            near = card.get('near_expiry') or []
-            for t in near:
-                key.add(('torrent', service, str(t['id'])))
-            if near:
-                soonest = near[0]
-                plural = 's' if len(near) != 1 else ''
-                lines.append(
-                    f"{card['label']}: {len(near)} torrent{plural} expiring within "
-                    f"{warn_days} days (soonest: {soonest['filename']} in "
-                    f"{soonest['days_left']}d)")
         account = card.get('account') or {}
         if 'error' in account:
             if ('account', service) in prev_key:
@@ -226,7 +199,7 @@ def _run_sweep(now=None):
     warn_days = _warn_days()
 
     providers = [
-        _provider_snapshot(service, client, now, warn_days)
+        _provider_snapshot(service, client, now)
         for service, client in debrid_client._all_configured_clients()
     ]
 
@@ -243,14 +216,15 @@ def _run_sweep(now=None):
         changed = warn_key != _last_warn_key
         _last_warn_key = warn_key
 
-    if warn_key and changed:
+    # Notify only with something to say: a set that merely shrank around an
+    # errored (carried) entry has no body lines, and an empty notification
+    # helps no one (some Apprise targets reject it).
+    if warn_key and changed and lines:
         body = '\n'.join(lines)
-        torrent_count = sum(1 for item in warn_key if item[0] == 'torrent')
         account_count = sum(1 for item in warn_key if item[0] == 'account')
         try:
             _log_warning_event(lines, {
-                'torrents': torrent_count, 'accounts': account_count,
-                'warn_days': warn_days,
+                'accounts': account_count, 'warn_days': warn_days,
             })
         except Exception as e:
             logger.warning(f"[debrid_quota] history log failed: {e}")

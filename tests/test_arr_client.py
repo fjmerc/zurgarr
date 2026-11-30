@@ -301,6 +301,21 @@ class TestSonarrClient:
         assert '2 episode(s)' in result['message']
 
     @patch('urllib.request.urlopen')
+    def test_ensure_and_search_records_its_cause(self, mock_urlopen, sonarr, monkeypatch):
+        """The search it triggers says why it ran (prod: 142 of 145 search
+        events in 30 days had no cause, so the Activity page couldn't say)."""
+        mock_urlopen.side_effect = [
+            _mock_urlopen([{'id': 5, 'title': 'My Show', 'tmdbId': 123}]),
+            _mock_urlopen([{'id': 100, 'seasonNumber': 1, 'episodeNumber': 1}]),
+            _mock_urlopen({'records': []}),  # queue cleanup
+        ]
+        seen = []
+        monkeypatch.setattr(sonarr, 'search_episodes',
+                            lambda ids, media_title=None, cause=None: seen.append(cause) or {'id': 1})
+        sonarr.ensure_and_search('My Show', 123, 1, [1], cause='gap_fill_search')
+        assert seen == ['gap_fill_search']
+
+    @patch('urllib.request.urlopen')
     def test_ensure_and_search_not_found(self, mock_urlopen, sonarr):
         # get_all_series empty, lookup empty
         responses = [
@@ -1201,6 +1216,20 @@ class TestRadarrClient:
         ])
         result = radarr.ensure_and_search('Inception', 27205)
         assert result['status'] == 'exists'
+
+    @patch('urllib.request.urlopen')
+    def test_ensure_and_search_records_its_cause(self, mock_urlopen, radarr, monkeypatch):
+        mock_urlopen.side_effect = [
+            _mock_urlopen([{'id': 1, 'title': 'Inception', 'tmdbId': 27205, 'hasFile': True, 'tags': []}]),
+            _mock_urlopen([]),  # download clients (no blackhole)
+            _mock_urlopen({'records': []}),  # queue cleanup
+        ]
+        seen = []
+        monkeypatch.setattr(radarr, 'search_movie',
+                            lambda mid, media_title=None, cause=None: seen.append(cause) or {'id': 1})
+        radarr.ensure_and_search('Inception', 27205, prefer_debrid=False,
+                                 cause='user_triggered_search')
+        assert seen == ['user_triggered_search']
 
     @patch('urllib.request.urlopen')
     def test_ensure_and_search_existing_with_file_prefer_debrid_triggers_search(self, mock_urlopen, radarr):
@@ -3697,3 +3726,43 @@ class TestClearUnavailableQueueItems:
             warnings.simplefilter('error', DeprecationWarning)
             client._clear_unavailable_queue_items(7)
         assert deleted == ['/api/v3/queue/2']
+
+
+
+def test_every_ensure_and_search_caller_says_why():
+    """Every production call names its cause, so its search event can say
+    why it ran (prod: 142 of 145 search events in 30 days had none)."""
+    import ast
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent
+    missing = []
+    for path in list((root / 'utils').glob('*.py')) + list(root.glob('*.py')):
+        if path.name == 'arr_client.py':
+            continue
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ('ensure_and_search', 'search_episodes', 'search_movie')
+                    and not any(k.arg == 'cause' for k in node.keywords)):
+                missing.append(f'{path.name}:{node.lineno}')
+    assert not missing, f'arr searches without cause=: {missing}'
+
+
+@pytest.mark.parametrize('cause, counted', [
+    ('gap_fill_search', True), ('incomplete_release_research', True),
+    ('user_triggered_search', False),
+])
+def test_repeating_search_causes_carry_a_retry_count(cause, counted, monkeypatch):
+    """Gap-fill re-searches the same targets every scan: its events say
+    which retry they are ("retry #N"); a user's click doesn't."""
+    from utils import retry_counter, history
+    from utils.arr_client import SonarrClient
+    retry_counter.reset_all()
+    events = []
+    monkeypatch.setattr(history, 'log_event', lambda *a, **kw: events.append(kw.get('meta')))
+    client = SonarrClient.__new__(SonarrClient)
+    monkeypatch.setattr(client, '_post', lambda path, body: {'id': 7}, raising=False)
+    for _ in range(2):
+        client.search_episodes([101, 102], media_title='Lucky Hank', cause=cause)
+    retry_counter.reset_all()
+    assert [m.get('cycle_n') for m in events] == ([1, 2] if counted else [None, None])

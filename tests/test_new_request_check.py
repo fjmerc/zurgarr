@@ -85,6 +85,17 @@ def test_movie_not_wanted_now_is_skipped(env, kw):
     assert env['requested'] == []
 
 
+@pytest.mark.parametrize('status', ['announced', 'tba'])
+def test_announced_movie_is_not_a_new_request_to_recover(env, status):
+    """Requested while still announced (minimum availability "announced"
+    makes Radarr call it available): nothing to recover yet."""
+    m = _movie()
+    m.update(status=status, year=2099, inCinemas='2099-12-15T00:00:00Z')
+    env['radarr'].get_all_movies.return_value = [m]
+    st.new_request_check()
+    assert env['requested'] == []
+
+
 def test_movie_radarr_grabbed_is_left_to_the_blackhole(env):
     """A grab goes through the blackhole, which starts the scan itself when
     it turns one down."""

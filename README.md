@@ -122,8 +122,8 @@ observe. Capabilities grouped by intent:
   rclone settings apply on the next container start; the UI says when)
 - **Activity history log** — every grab, compromise, symlink event, and
   debrid add, filterable by type and time
-- **Debrid quota & expiry dashboard** — per-provider account expiry,
-  storage usage, and TorBox torrents about to expire
+- **Debrid quota & expiry dashboard** — per-provider account expiry
+  and storage usage
 - **Apprise notifications** across 90+ services (Discord, Telegram,
   Slack, email, etc.) with optional daily digest mode
 - **Prometheus metrics endpoint** for Grafana / Alertmanager (canned dashboard in [`grafana/`](grafana/))

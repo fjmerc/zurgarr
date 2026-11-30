@@ -2,9 +2,9 @@
 
 v1 is surface + notify only: a scheduled sweep polls each configured
 provider for account status + torrent list, caches a summary for the
-System page / /metrics, and emits a change-gated warning when torrents
-enter the expiry window or the account itself nears expiry. No
-auto-remediation.
+System page / /metrics, and emits a change-gated warning when an
+account nears expiry. No per-torrent expiry (TorBox's expires_at
+predicted nothing), no auto-remediation.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -144,38 +144,7 @@ class TestSweepSummary:
         assert card['storage'] == {'count': 2, 'bytes': 350}
         assert card['account']['premium'] is True
         assert card['account']['days_remaining'] == 90
-        assert card['near_expiry'] == []
-
-    def test_tb_near_expiry_sorted_soonest_first(self, quiet):
-        tb = _tb_client(torrents=[
-            {'id': '1', 'filename': 'Far.mkv', 'hash': 'AA', 'status': 'completed',
-             'bytes': 1, 'expires_at': _iso(NOW + timedelta(days=30))},
-            {'id': '2', 'filename': 'Soon.mkv', 'hash': 'BB', 'status': 'completed',
-             'bytes': 1, 'expires_at': _iso(NOW + timedelta(days=3))},
-            {'id': '3', 'filename': 'Sooner.mkv', 'hash': 'CC', 'status': 'completed',
-             'bytes': 1, 'expires_at': _iso(NOW + timedelta(days=1))},
-            {'id': '4', 'filename': 'NoExpiry.mkv', 'hash': 'DD', 'status': 'completed',
-             'bytes': 1, 'expires_at': None},
-        ])
-        with patch('utils.debrid_client._all_configured_clients',
-                   return_value=[('torbox', tb)]):
-            debrid_quota._run_sweep(now=NOW)
-        (card,) = debrid_quota.get_summary()['providers']
-        names = [t['filename'] for t in card['near_expiry']]
-        assert names == ['Sooner.mkv', 'Soon.mkv']
-        assert card['near_expiry'][0]['days_left'] == 1
-        assert card['near_expiry'][0]['expires_at'] == _iso(NOW + timedelta(days=1))
-
-    def test_already_expired_included_with_zero_days(self, quiet):
-        tb = _tb_client(torrents=[
-            {'id': '1', 'filename': 'Gone.mkv', 'hash': 'AA', 'status': 'completed',
-             'bytes': 1, 'expires_at': _iso(NOW - timedelta(days=2))},
-        ])
-        with patch('utils.debrid_client._all_configured_clients',
-                   return_value=[('torbox', tb)]):
-            debrid_quota._run_sweep(now=NOW)
-        (card,) = debrid_quota.get_summary()['providers']
-        assert card['near_expiry'][0]['days_left'] == 0
+        assert 'near_expiry' not in card
 
     def test_account_error_isolated_from_storage(self, quiet):
         import requests
@@ -200,7 +169,6 @@ class TestSweepSummary:
         (card,) = debrid_quota.get_summary()['providers']
         assert 'error' in card['storage']
         assert card['account']['premium'] is True
-        assert card['near_expiry'] == []
 
     def test_no_account_expiration_days_remaining_none(self, quiet):
         rd = _rd_client(account={'premium': True, 'expiration': None})
@@ -236,42 +204,52 @@ class TestSweepSummary:
 
 class TestWarningGate:
 
-    def _tb_with_soon(self):
-        return _tb_client(torrents=[
-            {'id': '9', 'filename': 'Soon.mkv', 'hash': 'AA', 'status': 'completed',
-             'bytes': 1, 'expires_at': _iso(NOW + timedelta(days=2))},
-        ])
+    def _rd_soon(self, days=3):
+        return _rd_client(account={'premium': True, 'expiration': _iso(NOW + timedelta(days=days))})
 
     def test_notifies_on_new_warning(self, quiet):
         with patch('utils.debrid_client._all_configured_clients',
-                   return_value=[('torbox', self._tb_with_soon())]):
+                   return_value=[('realdebrid', self._rd_soon())]):
             debrid_quota._run_sweep(now=NOW)
         assert quiet.call_count == 1
         event = quiet.call_args[0][0]
         assert event == 'debrid_expiry_warning'
 
     def test_same_warning_set_not_renotified(self, quiet):
+        """The daily countdown alone never re-notifies."""
         with patch('utils.debrid_client._all_configured_clients',
-                   return_value=[('torbox', self._tb_with_soon())]):
+                   return_value=[('realdebrid', self._rd_soon(3))]):
             debrid_quota._run_sweep(now=NOW)
-            debrid_quota._run_sweep(now=NOW + timedelta(hours=6))
+        with patch('utils.debrid_client._all_configured_clients',
+                   return_value=[('realdebrid', self._rd_soon(2))]):
+            debrid_quota._run_sweep(now=NOW + timedelta(days=1))
         assert quiet.call_count == 1
 
     def test_changed_warning_set_renotifies(self, quiet):
-        tb1 = self._tb_with_soon()
-        tb2 = _tb_client(torrents=[
-            {'id': '9', 'filename': 'Soon.mkv', 'hash': 'AA', 'status': 'completed',
-             'bytes': 1, 'expires_at': _iso(NOW + timedelta(days=2))},
-            {'id': '10', 'filename': 'Also.mkv', 'hash': 'BB', 'status': 'completed',
-             'bytes': 1, 'expires_at': _iso(NOW + timedelta(days=4))},
-        ])
+        tb_soon = _tb_client(account={'premium': True, 'expiration': _iso(NOW + timedelta(days=4))})
         with patch('utils.debrid_client._all_configured_clients',
-                   return_value=[('torbox', tb1)]):
+                   return_value=[('realdebrid', self._rd_soon())]):
             debrid_quota._run_sweep(now=NOW)
         with patch('utils.debrid_client._all_configured_clients',
-                   return_value=[('torbox', tb2)]):
+                   return_value=[('realdebrid', self._rd_soon()), ('torbox', tb_soon)]):
             debrid_quota._run_sweep(now=NOW + timedelta(hours=6))
         assert quiet.call_count == 2
+
+    def test_torrent_expiry_dates_never_warn(self, quiet):
+        """TorBox's per-torrent expires_at predicted nothing (prod: it is
+        "last update + 24 h / 30 d" and torrents outlive it), so it no
+        longer warns or appears on the card."""
+        tb = _tb_client(torrents=[
+            {'id': '9', 'filename': 'Soon.mkv', 'hash': 'AA', 'status': 'completed',
+             'bytes': 1, 'expires_at': _iso(NOW + timedelta(days=1))},
+        ])
+        with patch('utils.debrid_client._all_configured_clients',
+                   return_value=[('torbox', tb)]):
+            debrid_quota._run_sweep(now=NOW)
+        assert quiet.call_count == 0
+        (card,) = debrid_quota.get_summary()['providers']
+        assert card['storage'] == {'count': 1, 'bytes': 1}
+        assert 'near_expiry' not in card
 
     def test_no_warnings_no_notify(self, quiet):
         with patch('utils.debrid_client._all_configured_clients',
@@ -288,13 +266,12 @@ class TestWarningGate:
             debrid_quota._run_sweep(now=NOW)
         assert quiet.call_count == 1
 
-    def test_warning_body_mentions_provider_and_count(self, quiet):
+    def test_warning_body_mentions_provider_and_days(self, quiet):
         with patch('utils.debrid_client._all_configured_clients',
-                   return_value=[('torbox', self._tb_with_soon())]):
+                   return_value=[('realdebrid', self._rd_soon(3))]):
             debrid_quota._run_sweep(now=NOW)
         body = quiet.call_args[0][2]
-        assert 'TorBox' in body
-        assert '1' in body
+        assert body == 'Real-Debrid account expires in 3 days'
 
 
 # ---------------------------------------------------------------------------
@@ -376,22 +353,6 @@ class TestWarnSetStability:
     """A transient provider error must not flap the warn set — an errored
     probe is not a membership change (bug-hunter finding #1)."""
 
-    def _tb_ok(self):
-        return _tb_client(torrents=[
-            {'id': '9', 'filename': 'Soon.mkv', 'hash': 'AA', 'status': 'completed',
-             'bytes': 1, 'expires_at': _iso(NOW + timedelta(days=2))},
-        ])
-
-    def test_transient_list_error_does_not_renotify_on_recovery(self, quiet):
-        import requests
-        tb_err = _tb_client()
-        tb_err.list_torrents.side_effect = requests.ConnectionError('503')
-        for client, hours in ((self._tb_ok(), 0), (tb_err, 6), (self._tb_ok(), 12)):
-            with patch('utils.debrid_client._all_configured_clients',
-                       return_value=[('torbox', client)]):
-                debrid_quota._run_sweep(now=NOW + timedelta(hours=hours))
-        assert quiet.call_count == 1
-
     def test_transient_account_error_does_not_renotify_on_recovery(self, quiet):
         import requests
         soon = {'premium': True, 'expiration': _iso(NOW + timedelta(days=3))}
@@ -404,13 +365,32 @@ class TestWarnSetStability:
                 debrid_quota._run_sweep(now=NOW + timedelta(hours=hours))
         assert quiet.call_count == 1
 
+    def test_set_shrinking_around_an_errored_account_sends_nothing(self, quiet):
+        """RD and TB both near expiry; next sweep TB renewed while RD's probe
+        errored (carried, no body line): the set changed but there is
+        nothing to say, so no empty notification goes out."""
+        import requests
+        soon = {'premium': True, 'expiration': _iso(NOW + timedelta(days=3))}
+        with patch('utils.debrid_client._all_configured_clients',
+                   return_value=[('realdebrid', _rd_client(account=soon)),
+                                 ('torbox', _tb_client(account=soon))]):
+            debrid_quota._run_sweep(now=NOW)
+        rd_err = _rd_client()
+        rd_err.account_info.side_effect = requests.ConnectionError('503')
+        with patch('utils.debrid_client._all_configured_clients',
+                   return_value=[('realdebrid', rd_err), ('torbox', _tb_client())]):
+            debrid_quota._run_sweep(now=NOW + timedelta(hours=6))
+        assert quiet.call_count == 1
+        assert all(c.args[2] for c in quiet.call_args_list)
+
     def test_genuinely_cleared_warning_does_clear(self, quiet):
-        """A successful sweep with the torrent gone (not errored) clears the
-        set, so its later return legitimately re-notifies."""
-        for client, hours in ((self._tb_ok(), 0), (_tb_client(), 6),
-                              (self._tb_ok(), 12)):
+        """A successful sweep with the account renewed (not errored) clears
+        the set, so a later return legitimately re-notifies."""
+        soon = {'premium': True, 'expiration': _iso(NOW + timedelta(days=3))}
+        for client, hours in ((_rd_client(account=soon), 0), (_rd_client(), 6),
+                              (_rd_client(account=soon), 12)):
             with patch('utils.debrid_client._all_configured_clients',
-                       return_value=[('torbox', client)]):
+                       return_value=[('realdebrid', client)]):
                 debrid_quota._run_sweep(now=NOW + timedelta(hours=hours))
         assert quiet.call_count == 2
 

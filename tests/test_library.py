@@ -5452,6 +5452,37 @@ class TestWantedGhostImdbId:
             _apply_radarr_wanted_movies(movies)
         assert movies[0]['imdb_id'] == 'tt0099810'
 
+    @pytest.mark.parametrize('status, available, extra, out', [
+        ('announced', True, {'inCinemas': '2099-12-15T00:00:00Z'}, False),
+        ('tba', True, {'year': 2099}, False),
+        ('inCinemas', True, {}, True),
+        ('released', True, {}, True),
+        ('released', False, {}, False),   # Radarr's own gate still applies
+        (None, True, {}, True),           # no status: trust isAvailable
+        # Fails open: Radarr's stored status lags a date already passed...
+        ('announced', True, {'inCinemas': '2020-01-10T00:00:00Z'}, True),
+        ('announced', True, {'digitalRelease': '2021-03-01T00:00:00Z',
+                             'inCinemas': '2099-01-01T00:00:00Z'}, True),
+        # ...and a film TMDB has no dates for stays "announced" for good.
+        ('announced', True, {'year': 1998}, True),
+        ('announced', True, {'year': 2099}, False),
+        ('announced', True, {'year': None}, False),
+    ])
+    def test_announced_film_is_not_available(self, status, available, extra, out):
+        """Radarr calls an announced film available when its minimum
+        availability is "announced"; it has no releases yet, so Wanted
+        recovery mustn't search it, nor the Stuck list flag it."""
+        from utils.library import _apply_radarr_wanted_movies
+        movies = []
+        rm = {'id': 1, 'tmdbId': 2, 'imdbId': 'tt1', 'title': 'Dune: Part Three',
+              'year': 2099, 'monitored': True, 'hasFile': False, 'isAvailable': available}
+        rm.update(extra)
+        if status:
+            rm['status'] = status
+        with _fake_radarr([rm]):
+            _apply_radarr_wanted_movies(movies)
+        assert movies[0]['is_available'] is out
+
     def test_ghosts_carry_the_original_language(self):
         """Wanted recovery's language rule reads an untagged release as the
         title's original language, like the arr does."""

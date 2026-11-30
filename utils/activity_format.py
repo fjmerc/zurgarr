@@ -236,6 +236,18 @@ def _fmt_preference_enforce_search(ev, meta):
     return short, short
 
 
+def _fmt_gap_fill_search(ev, meta):
+    svc = meta.get('arr_service', 'arr').capitalize()
+    short = f'{svc} search — missing from the library (gap-fill){_cycle_suffix(meta)}'
+    return short, short
+
+
+def _fmt_incomplete_release_research(ev, meta):
+    svc = meta.get('arr_service', 'arr').capitalize()
+    short = f'{svc} search — a release lacked episodes it claimed{_cycle_suffix(meta)}'
+    return short, short
+
+
 def _fmt_local_fallback_grab(ev, meta):
     svc = meta.get('arr_service', 'arr').capitalize()
     short = f'{svc} local fallback — grabbed from usenet/local indexer'
@@ -642,6 +654,8 @@ _CAUSE_FORMATTERS = {
     'stale_grab_retry': _fmt_stale_grab_retry,
     'symlink_repair_research': _fmt_symlink_repair_research,
     'preference_enforce_search': _fmt_preference_enforce_search,
+    'gap_fill_search': _fmt_gap_fill_search,
+    'incomplete_release_research': _fmt_incomplete_release_research,
     'local_fallback_grab': _fmt_local_fallback_grab,
     'preference_source_switch': _fmt_preference_source_switch,
     'routing_repaired': _fmt_routing_repaired,
@@ -816,6 +830,8 @@ FORMATTER_JS = r"""
     },
     symlink_repair_research: function(ev,m){ return cap(m.arr_service) + ' search — symlink repair fallback' + cycleSuffix(m); },
     preference_enforce_search: function(ev,m){ return cap(m.arr_service) + ' search — preference enforcement' + cycleSuffix(m); },
+    gap_fill_search: function(ev,m){ return cap(m.arr_service) + ' search — missing from the library (gap-fill)' + cycleSuffix(m); },
+    incomplete_release_research: function(ev,m){ return cap(m.arr_service) + ' search — a release lacked episodes it claimed' + cycleSuffix(m); },
     local_fallback_grab: function(ev,m){ return cap(m.arr_service) + ' local fallback — grabbed from usenet/local indexer'; },
     preference_source_switch: function(ev,m){ return 'Source switch: ' + (m.from||'?') + ' → ' + (m.to||'?'); },
     routing_repaired: function(ev,m){
