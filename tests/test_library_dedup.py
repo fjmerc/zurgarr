@@ -350,6 +350,7 @@ class TestPlanForeignFolders:
 
     _DARK = [{'title': 'Dark', 'path': '/data/media/tv/Dark', 'id': 1, 'tmdbId': None}]
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores file permissions')
     def test_unreadable_arr_folder_holds_unmatched_rows(self, tmp_path):
         """If an arr folder can't be read, whether an unmatched link shares
         its file is unknown — never fall back to dropping the Plex item."""

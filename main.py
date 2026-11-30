@@ -1,6 +1,6 @@
 from base import *
 from utils.logger import *
-from version import VERSION
+from version import version_label
 import plex_debrid_ as p
 import zurg as z
 from rclone import rclone
@@ -66,7 +66,7 @@ def shutdown(signum, frame):
 def main():
     logger = get_logger()
 
-    version = VERSION
+    version = version_label()
 
     banner = (
         "\n"

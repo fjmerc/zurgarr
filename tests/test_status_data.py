@@ -64,6 +64,7 @@ class TestStatusData:
         sd.add_event('test', 'hello')
         data = sd.to_dict()
         assert 'version' in data
+        assert 'build' in data   # the running commit, or None when unknown
         assert 'uptime_seconds' in data
         assert 'processes' in data
         assert 'mounts' in data

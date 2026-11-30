@@ -22,7 +22,7 @@ from urllib.parse import urlparse, parse_qs, unquote as url_unquote
 from utils.env import secret_or_env
 from utils.api_metrics import api_metrics as _api_metrics
 from utils.logger import get_logger
-from version import VERSION
+from version import VERSION, build_commit
 
 logger = get_logger()
 
@@ -752,6 +752,7 @@ class StatusData:
     def __init__(self):
         self.start_time = time.time()
         self.version = VERSION
+        self.build = build_commit()
         self.recent_events = collections.deque(maxlen=100)
         self.error_count = 0
         self._lock = threading.Lock()
@@ -869,6 +870,7 @@ class StatusData:
 
         return {
             'version': self.version,
+            'build': self.build,
             'uptime_seconds': int(time.time() - self.start_time),
             'processes': processes,
             'mounts': mounts,
@@ -1442,7 +1444,7 @@ document.addEventListener('click',function(e){
 function update(){
   var _fd=document.getElementById('fetch-dot');if(_fd)_fd.className='pulse-dot fetching';
   fetch('/api/status').then(r=>r.json()).then(d=>{
-    var hm=document.getElementById('header-meta');if(hm)hm.textContent='v'+d.version;
+    var hm=document.getElementById('header-meta');if(hm)hm.textContent='v'+d.version+(d.build?' ('+d.build+')':'');
     document.getElementById('uptime').textContent=fmt(d.uptime_seconds);
     document.getElementById('errors').textContent=d.error_count;
     document.getElementById('error-line').style.display=d.error_count>0?'block':'none';

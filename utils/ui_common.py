@@ -412,7 +412,7 @@ window._hasAuthReady=fetch('/api/auth/check').then(function(r){window._hasAuth=r
 /* Version display in sidebar */
 fetch('/api/status').then(function(r){return r.json()}).then(function(d){
   var el=document.getElementById('header-meta');
-  if(el&&d.version)el.textContent='v'+d.version;
+  if(el&&d.version)el.textContent='v'+d.version+(d.build?' ('+d.build+')':'');
 }).catch(function(){});
 /* Lazy confirm dialog */
 function _ensureDialog(){

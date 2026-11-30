@@ -324,6 +324,9 @@ def get_logger(log_name='ZURGARR', log_dir='./log'):
         max_log_size = 10 * 1024 * 1024
     
     log_path = os.path.join(log_dir, log_filename)
+    # The image creates /log, but a fresh checkout (tests, CI, running from
+    # source) has no ./log yet and the first import would crash.
+    os.makedirs(log_dir, exist_ok=True)
     handler = CustomRotatingFileHandler(log_path, when="midnight", interval=1, backupCount=backupCount, maxBytes=max_log_size)
     os.chmod(log_path, 0o666)
     

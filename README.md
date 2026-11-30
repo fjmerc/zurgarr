@@ -204,8 +204,14 @@ that walks it through every step below, with a check after each one.
 ### 1. Build the image
 
 ```bash
-docker build -t zurgarr https://github.com/fjmerc/zurgarr.git
+docker build -t zurgarr \
+  --build-arg ZURGARR_COMMIT=$(git ls-remote https://github.com/fjmerc/zurgarr.git HEAD | cut -c1-7) \
+  https://github.com/fjmerc/zurgarr.git
 ```
+
+The `--build-arg` line is optional: it stamps the newest commit at build
+time, so the dashboard shows `v2.21.0 (6fbc5fa)` instead of just the version. From a
+local clone, use `--build-arg ZURGARR_COMMIT=$(git rev-parse --short HEAD) .`
 
 ### 2. Create directories
 
@@ -255,7 +261,9 @@ docker compose up -d
 There are no published images — rebuild and restart:
 
 ```bash
-docker build -t zurgarr https://github.com/fjmerc/zurgarr.git
+docker build -t zurgarr \
+  --build-arg ZURGARR_COMMIT=$(git ls-remote https://github.com/fjmerc/zurgarr.git HEAD | cut -c1-7) \
+  https://github.com/fjmerc/zurgarr.git
 docker compose up -d
 ```
 
