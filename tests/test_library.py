@@ -5420,6 +5420,95 @@ class TestApplySonarrMonitoredFilterReturnsMatchedIds:
             matched = _apply_sonarr_monitored_filter(shows)
         assert matched == {77}
 
+    def test_matched_show_records_its_series_id(self):
+        """Season recovery needs to know Sonarr tracks the show; an
+        unmatched one (a misread folder) carries no id."""
+        from utils.library import _apply_sonarr_monitored_filter
+        shows = [{'title': 'Show', 'year': None},
+                 {'title': 'Orphan', 'year': None}]
+        series = [{
+            'id': 77, 'title': 'Show', 'tmdbId': 42,
+            'seasons': [{'seasonNumber': 1, 'monitored': True,
+                         'statistics': {'episodeCount': 10, 'episodeFileCount': 6}}],
+        }]
+        with _fake_sonarr(series):
+            _apply_sonarr_monitored_filter(shows)
+        assert shows[0]['_sonarr_series_id'] == 77
+        assert '_sonarr_series_id' not in shows[1]
+
+    def test_a_carried_marker_is_cleared_each_scan(self):
+        """A marker left on a reused dict must not outlive the scan that
+        earned it: Sonarr no longer tracks the show, or can't be read."""
+        from utils.library import _apply_sonarr_monitored_filter
+        with _fake_sonarr([]):
+            shows = [{'title': 'Gone', 'year': None, '_sonarr_series_id': 5}]
+            _apply_sonarr_monitored_filter(shows)
+        assert '_sonarr_series_id' not in shows[0]
+        with patch('utils.arr_client.get_download_service', return_value=(None, None)):
+            shows = [{'title': 'Gone', 'year': None, '_sonarr_series_id': 5}]
+            _apply_sonarr_monitored_filter(shows)
+        assert '_sonarr_series_id' not in shows[0]
+
+    def test_title_match_with_a_different_imdb_id_gets_no_marker(self):
+        """Folder 'The Penguin' read as another show (its own imdb id) shares
+        a name with a tracked series but isn't it."""
+        from utils.library import _apply_sonarr_monitored_filter
+        shows = [{'title': 'The Penguin', 'year': None, 'imdb_id': 'tt0000999'}]
+        series = [{'id': 7, 'title': 'The Penguin', 'tmdbId': 194764, 'imdbId': 'tt15435876',
+                   'seasons': [{'seasonNumber': 1, 'monitored': True,
+                                'statistics': {'episodeCount': 8, 'episodeFileCount': 3}}]}]
+        with _fake_sonarr(series):
+            _apply_sonarr_monitored_filter(shows)
+        assert '_sonarr_series_id' not in shows[0]
+
+    def test_title_match_with_the_same_imdb_id_is_marked(self):
+        from utils.library import _apply_sonarr_monitored_filter
+        shows = [{'title': 'The Penguin', 'year': None, 'imdb_id': 'tt15435876'}]
+        series = [{'id': 7, 'title': 'The Penguin', 'tmdbId': 194764, 'imdbId': 'tt15435876',
+                   'seasons': []}]
+        with _fake_sonarr(series):
+            _apply_sonarr_monitored_filter(shows)
+        assert shows[0]['_sonarr_series_id'] == 7
+
+    def test_tmdb_id_match_with_a_different_imdb_id_is_still_marked(self):
+        """The TMDB id agrees, only the IMDb ids differ: a data gap in one of
+        the sources, not a misread, so the show keeps season recovery."""
+        from utils.library import _apply_sonarr_monitored_filter
+        shows = [{'title': 'Show', 'year': None, 'imdb_id': 'tt1111111'}]
+        series = [{'id': 4, 'title': 'Show', 'tmdbId': 42, 'imdbId': 'tt2222222', 'seasons': []}]
+        with _fake_sonarr(series), patch('utils.tmdb.get_cached_tmdb_ids',
+                                         return_value={'shows': {'show': 42}}):
+            _apply_sonarr_monitored_filter(shows)
+        assert shows[0]['_sonarr_series_id'] == 4
+
+    def test_show_is_matched_by_imdb_id_when_titles_differ(self):
+        """Money Heist vs Sonarr's 'La Casa de Papel': same imdb id, no TMDB
+        cache hit.  It used to fall out of both Wanted recovery legs."""
+        from utils.library import _apply_sonarr_monitored_filter
+        shows = [{'title': 'Money Heist', 'year': 2017, 'imdb_id': 'tt6468322'}]
+        series = [{'id': 9, 'title': 'La Casa de Papel', 'imdbId': 'tt6468322',
+                   'seasons': [{'seasonNumber': 1, 'monitored': True,
+                                'statistics': {'episodeCount': 9, 'episodeFileCount': 4}}]}]
+        with _fake_sonarr(series):
+            matched = _apply_sonarr_monitored_filter(shows)
+        assert matched == {9}
+        assert shows[0]['_sonarr_series_id'] == 9
+        assert shows[0]['missing_episodes'] == 5
+
+    def test_imdb_id_tells_reboot_siblings_apart(self):
+        """Two Sonarr series share the title 'Magnum P.I.'; the title match
+        is ambiguous, the imdb id is not."""
+        from utils.library import _apply_sonarr_monitored_filter
+        shows = [{'title': 'Magnum P.I.', 'year': None, 'imdb_id': 'tt3911250'}]
+        series = [
+            {'id': 1, 'title': 'Magnum P.I.', 'imdbId': 'tt0081912', 'seasons': []},
+            {'id': 2, 'title': 'Magnum P.I.', 'imdbId': 'tt3911250', 'seasons': []},
+        ]
+        with _fake_sonarr(series):
+            matched = _apply_sonarr_monitored_filter(shows)
+        assert matched == {2}
+        assert shows[0]['_sonarr_series_id'] == 2
+
     def test_returns_empty_set_when_unmatched(self):
         from utils.library import _apply_sonarr_monitored_filter
         shows = [{'title': 'Orphan', 'year': None, 'missing_episodes': 7}]
@@ -8498,6 +8587,27 @@ class TestTbScanTruncationFallback:
         assert base['Alpha'].get('has_alt_source') is not True
         assert base['Alpha']['source'] == 'debrid'
 
+    def test_truncated_scan_does_not_mutate_the_last_good_baseline(self, monkeypatch):
+        """A truncated scan carries baseline items into the result; stages
+        after it mutate them (the Sonarr marker, episodes popped).  They must
+        be copies, or the next truncated scan sees a stale marker."""
+        full = [{'title': 'Beta', 'year': 2021, 'type': 'show', 'source': 'debrid',
+                 'source_debrid': 'torbox', '_episodes': {}}]
+        scanner = self._make_scanner_for_scan_read(monkeypatch, ([], full), truncated=False)
+        scanner._scan_read()
+
+        def fake_partial(tb_mount):
+            scanner._last_scan_mount_truncated = True
+            return ([], [])
+        monkeypatch.setattr(scanner, '_scan_torbox_via_api', fake_partial)
+        data = scanner._scan_read()
+        beta = next(s for s in data['shows'] if s['title'] == 'Beta')
+        beta['_sonarr_series_id'] = 5
+        beta.pop('_episodes', None)
+        base = scanner._last_tb_shows[0]
+        assert '_sonarr_series_id' not in base
+        assert '_episodes' in base
+
     def test_scan_mount_sets_truncated_flag_on_listing_oserror(self, tmp_dir, monkeypatch):
         """A listing OSError mid-walk (e.g. a TorBox 429) flags truncation."""
         tb_mount = os.path.join(tmp_dir, 'tb')
@@ -10036,6 +10146,7 @@ class TestRecoverWantedViaTorbox:
         monkeypatch.setattr(library, '_release_matches_title', lambda *a, **k: True)
         monkeypatch.setattr(library, '_release_covers_season', lambda *a, **k: 'episode')
         shows = [{'title': 'Show', 'source': 'debrid', 'imdb_id': 'tt9', '_profile_id': 8,
+                  '_sonarr_series_id': 3,
                   'missing_episodes': 1}]
         sc._recover_wanted_via_debrid(shows, [], {})
         assert [a['info_hash'] for a in wire['adds']] == ['b' * 40]
@@ -10296,6 +10407,10 @@ class TestWantedSeasonPackRecovery:
         monkeypatch.setenv('WANTED_TB_RECOVERY_ENABLED', 'true')
         monkeypatch.delenv('WANTED_TB_RECOVERY_MAX_PER_SCAN', raising=False)
         monkeypatch.delenv('WANTED_SEASON_RECOVERY_ENABLED', raising=False)
+        # Default: no Sonarr, whatever the host env says; the gate tests
+        # opt in via self._sonarr().
+        import utils.arr_client as arr
+        monkeypatch.setattr(arr, 'get_download_service', lambda kind: (None, None))
 
         state = {
             'adds': [],
@@ -10356,6 +10471,46 @@ class TestWantedSeasonPackRecovery:
         assert add['media_title'] == 'The Americans'
         # A season pack is judged on the season, not the first missing episode.
         assert (add['expect']['season'], add['expect']['episode']) == (3, None)
+
+    # --- Sonarr-managed gate -------------------------------------------
+    # prod 2026-12-01: a Brazilian "Pinguim S01E05" release of The Penguin
+    # was read as TMDB's Pororo; Sonarr had no such series, yet season
+    # recovery bought a Russian Pororo season for it.
+
+    def _sonarr(self, monkeypatch, svc='sonarr'):
+        import utils.arr_client as arr
+        monkeypatch.setattr(arr, 'get_download_service',
+                            lambda kind: (object(), svc) if svc else (None, None))
+
+    def test_show_sonarr_does_not_track_is_not_recovered(self, wire, monkeypatch):
+        self._sonarr(monkeypatch)
+        sc = self._scanner({'tt2149175': [(3, 2)]})
+        sc._recover_wanted_via_debrid([self._partial()], [], {})
+        assert wire['searches'] == []
+        assert wire['adds'] == []
+
+    def test_show_sonarr_tracks_is_recovered(self, wire, monkeypatch):
+        self._sonarr(monkeypatch)
+        sc = self._scanner({'tt2149175': [(3, 2)]})
+        show = dict(self._partial(), _sonarr_series_id=12)
+        sc._recover_wanted_via_debrid([show], [], {})
+        assert len(wire['adds']) == 1
+
+    def test_without_sonarr_a_hand_imported_show_is_still_recovered(self, wire, monkeypatch):
+        self._sonarr(monkeypatch, svc=None)
+        sc = self._scanner({'tt2149175': [(3, 2)]})
+        sc._recover_wanted_via_debrid([self._partial()], [], {})
+        assert len(wire['adds']) == 1
+
+    def test_unknown_sonarr_state_recovers_nothing(self, wire, monkeypatch):
+        import utils.arr_client as arr
+
+        def _boom(kind):
+            raise RuntimeError('config unreadable')
+        monkeypatch.setattr(arr, 'get_download_service', _boom)
+        sc = self._scanner({'tt2149175': [(3, 2)]})
+        sc._recover_wanted_via_debrid([self._partial()], [], {})
+        assert wire['adds'] == []
 
     def test_single_episode_fallback_when_no_pack(self, wire):
         wire['torrentio'] = [

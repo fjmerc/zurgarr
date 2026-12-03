@@ -2256,8 +2256,9 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
 
     Matching cascade (TMDB ID first since it's the only unambiguous
     identifier): cached-TMDB-ID under either the parsed folder title or
-    the enrichment-upgraded title → exact lowercase title (year-qualified
-    then plain) → ``_norm_for_matching`` fuzzy.  Collision-safe: if two
+    the enrichment-upgraded title → the show's IMDb ID against Sonarr's →
+    exact lowercase title (year-qualified then plain) →
+    ``_norm_for_matching`` fuzzy.  Collision-safe: if two
     Sonarr series share a lowercase or normalized title (common for
     reboots like "Magnum P.I." 1980 vs 2018, or international retitles),
     those title-level keys are marked ambiguous and skipped — TMDB ID
@@ -2287,6 +2288,9 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
     matched_ids = set()
     if not shows:
         return matched_ids
+    # The marker is per scan: never honor one carried over on a reused dict.
+    for show in shows:
+        show.pop('_sonarr_series_id', None)
     try:
         from utils.arr_client import get_download_service
         client, svc = get_download_service('show')
@@ -2304,11 +2308,15 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
         return matched_ids
 
     by_tmdb = {}
+    by_imdb = {}
     by_norm = {}
     by_title = {}
     norm_collisions = set()
     title_collisions = set()
     for s in series_list:
+        iid = s.get('imdbId')
+        if iid:
+            by_imdb.setdefault(iid, s)
         tid = s.get('tmdbId')
         if tid:
             # TMDB IDs are globally unique so a duplicate is a Sonarr
@@ -2383,6 +2391,13 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
                 series = by_tmdb.get(tmdb_id)
                 if series:
                     break
+        by_title_only = False
+
+        # 1b) IMDb ID match — the same identity by another key, for a show
+        # whose TMDB-id lookup missed or whose title differs from Sonarr's
+        # (retitles, reboot siblings sharing a bare title).
+        if not series and show.get('imdb_id'):
+            series = by_imdb.get(show['imdb_id'])
 
         # 2/3) Title match (exact year-qualified → exact plain → fuzzy
         # norm), skipping any key shared by multiple Sonarr series.
@@ -2390,6 +2405,7 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
             for candidate in (title, parsed_title):
                 series = _title_match(candidate, year)
                 if series:
+                    by_title_only = True
                     break
 
         if not series:
@@ -2398,6 +2414,15 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
         sid = series.get('id')
         if sid is not None:
             matched_ids.add(sid)
+            # Marks the show as one Sonarr tracks; Wanted season recovery
+            # buys nothing for a show without it (a misread folder).  A title
+            # match alone isn't identity: when both sides name an IMDb id and
+            # they differ, the folder was read as a different show than the
+            # series it shares a name with, so it gets no marker.  (An ID
+            # match that disagrees on IMDb is a data gap, not a misread.)
+            s_imdb, show_imdb = series.get('imdbId'), show.get('imdb_id')
+            if not (by_title_only and s_imdb and show_imdb and s_imdb != show_imdb):
+                show['_sonarr_series_id'] = sid
         if series.get('qualityProfileId'):
             # Wanted recovery only adds releases this profile allows.
             show['_profile_id'] = series['qualityProfileId']
@@ -4715,8 +4740,13 @@ class LibraryScanner:
             # flipping the whole TB library to "Wanted" hourly.
             if tb_incomplete:
                 if self._last_tb_movies is not None or self._last_tb_shows is not None:
-                    tb_movies = self._union_tb_items(self._last_tb_movies or [], tb_movies)
-                    tb_shows = self._union_tb_items(self._last_tb_shows or [], tb_shows)
+                    # Deep-copy, as the complete-scan branch does: the stages
+                    # below mutate items, and sharing the baseline dicts
+                    # corrupted it (stripped episodes, stale Sonarr marker).
+                    tb_movies = self._union_tb_items(
+                        copy.deepcopy(self._last_tb_movies or []), tb_movies)
+                    tb_shows = self._union_tb_items(
+                        copy.deepcopy(self._last_tb_shows or []), tb_shows)
                     logger.warning(
                         "[library] TB scan incomplete (rate-limited/timeout) — "
                         "merged partial over last-good TB set (%d movies, %d shows) "
@@ -7077,10 +7107,27 @@ class LibraryScanner:
         # recovery keeps first claim on the shared TB budget.  Sorted by
         # missing-count descending so the biggest gaps drain first.
         if tb_ok and wanted_season_recovery_enabled():
+            # With Sonarr managing shows, only a show it tracks may be
+            # bought for.  A folder TMDB misread as another show (a
+            # Portuguese "Pinguim" release of The Penguin became Pororo)
+            # has no series, and its TMDB episode count is not something
+            # anyone asked for.  Fail closed if Sonarr's state is unknown.
+            try:
+                from utils.arr_client import get_download_service
+                sonarr_manages = get_download_service('show')[1] == 'sonarr'
+            except Exception:
+                sonarr_manages = True
             season_targets = []
             for s in shows:
                 if s.get('source') == 'wanted':
                     continue  # ghosts are handled above
+                if sonarr_manages and s.get('_sonarr_series_id') is None:
+                    # not a series Sonarr tracks
+                    if (isinstance(s.get('missing_episodes'), int)
+                            and s['missing_episodes'] > 0 and s.get('imdb_id')):
+                        logger.info(f"[library] Wanted recovery skips '{s.get('title')}': "
+                                    f"Sonarr doesn't track it as this show")
+                    continue
                 if s.get('_ambiguous_reboot'):
                     continue  # imdb_id is a sibling guess — never probe on it
                 if not s.get('imdb_id'):
