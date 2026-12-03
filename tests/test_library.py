@@ -1241,6 +1241,69 @@ class TestLibraryScannerScanDebrid:
         assert "Inception" in titles
         assert not any("050bd19" in t.lower() for t in titles)
 
+    @pytest.mark.parametrize('reverse', [False, True])
+    def test_a_yearless_release_of_a_reboot_family_joins_the_right_show(
+            self, tmp_dir, monkeypatch, reverse):
+        """prod 2026-12-03: an Italian/English Dark Matter S02E01-03 pack with
+        no year became a second card.  It joins the 2024 show by episode
+        titles, fills no slot the show's own copy holds, in either order."""
+        import json
+        from datetime import datetime, timezone
+        import utils.tmdb as tmdb
+        monkeypatch.setattr(tmdb, '_CACHE_PATH', os.path.join(tmp_dir, 'tmdb_cache.json'))
+        monkeypatch.setenv('TMDB_API_KEY', 'k')
+        now = datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+        def entry(tid, titles, status):
+            return {'cached_at': now, 'tmdb_id': tid, 'title': 'Dark Matter', 'status': status,
+                    'seasons': [{'number': 2, 'episodes': [
+                        {'number': i + 1, 'air_date': '2020-01-01', 'title': t}
+                        for i, t in enumerate(titles)]}]}
+        with open(tmdb._CACHE_PATH, 'w') as f:
+            json.dump({'shows': {
+                'dark matter (2015)': entry(1, ['Welcome to Your New Home', 'Kill Them All',
+                                                "I've Seen the Other Side of You"], 'Canceled'),
+                'dark matter (2024)': entry(2, ['A Quiet Life', 'A Perfect World',
+                                                'Everything Beautiful, Everything Terrible'],
+                                            'Returning Series'),
+            }}, f)
+
+        mount = os.path.join(tmp_dir, 'mount')
+        own = os.path.join(mount, 'Dark Matter 2024 S02E01 A Quiet Life 1080p WEB-DL')
+        ita = os.path.join(mount, 'Dark.Matter.S02E01-03.1080p.ATVP.WEB-DL.ITA.ENG.H.264-G66')
+        os.makedirs(own)
+        os.makedirs(ita)
+        open(os.path.join(own, 'Dark Matter 2024 S02E01 A Quiet Life 1080p WEB-DL.mkv'), 'w').write('x')
+        for n, t in ((1, 'A.Quiet.Life'), (2, 'A.Perfect.World'),
+                     (3, 'Everything.Beautiful.Everything.Terrible')):
+            open(os.path.join(ita, f'Dark.Matter.S02E0{n}.{t}.1080p.ATVP.WEB-DL.ITA.ENG.mkv'), 'w').write('x')
+
+        real = os.scandir
+
+        class _Ordered:
+            def __init__(self, path):
+                self._e = sorted(real(path), key=lambda e: e.name, reverse=reverse)
+            def __enter__(self):
+                return iter(self._e)
+            def __exit__(self, *a):
+                return False
+            def __iter__(self):
+                return iter(self._e)
+        monkeypatch.setattr(os, 'scandir',
+                            lambda p, *a, **k: _Ordered(p) if os.path.normpath(p) == os.path.normpath(mount)
+                            else real(p, *a, **k))
+
+        scanner = self._make_scanner(mount, monkeypatch)
+        _movies, shows = scanner._scan_mount(mount, flat_layout=True, source_debrid='torbox')
+        dm = [s for s in shows if s['title'] == 'Dark Matter']
+        assert len(dm) == 1
+        assert not dm[0].get('_ambiguous_reboot')
+        eps = dm[0]['_episodes']
+        assert sorted(eps) == [(2, 1), (2, 2), (2, 3)]
+        assert eps[(2, 1)]['file'].startswith('Dark Matter 2024 S02E01')   # the show's own copy
+        assert 'ITA.ENG' in eps[(2, 2)]['file']                              # gap filled
+        assert dm[0]['path'] == own
+
     def test_scan_mount_prefers_the_film_over_an_extras_release(self, tmp_dir, monkeypatch):
         """Two folders of one title on one debrid: an extras-only release
         listed first must not hide the film."""

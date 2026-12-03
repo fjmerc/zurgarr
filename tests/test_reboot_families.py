@@ -258,6 +258,338 @@ class TestResolveShowYearByEpisodes:
 
 
 # ---------------------------------------------------------------------------
+# tmdb.resolve_show_year_by_episodes — episode titles in file names
+# ---------------------------------------------------------------------------
+
+def _titled(title, tmdb_id, season_titles, **kw):
+    """Entry whose episodes carry titles: season_titles {season: [titles]}."""
+    e = _entry(title, tmdb_id, {sn: len(t) for sn, t in season_titles.items()}, **kw)
+    for sd in e['seasons']:
+        for ep in sd['episodes']:
+            ep['title'] = season_titles[sd['number']][ep['number'] - 1]
+    return e
+
+
+def _seed_dark_matter():
+    """prod 2026-12-03: both runs have a S02 with 10+ episodes."""
+    _seed_cache(shows={
+        'dark matter (2015)': dict(_titled('Dark Matter', 100, {
+            2: ['Welcome to Your New Home', 'Kill Them All', "I've Seen the Other Side of You",
+                'We Were Family', 'Isn\'t That a Paradox', 'Space', 'The Pyramid Is Here',
+                'Whatever', 'Nine', 'Ten']}), status='Canceled'),
+        'dark matter (2024)': dict(_titled('Dark Matter', 200, {
+            2: ['A Quiet Life', 'A Perfect World', 'Everything Beautiful, Everything Terrible',
+                'Stars, Hide Your Fires', 'Five', 'Six', 'The Pyramid', 'Eight', 'Nine', 'Ten']}),
+            status='Returning Series'),
+    })
+
+
+F = 'Dark.Matter.S02E0{n}.{t}.1080p.ATVP.WEB-DL.ITA.ENG.DDP5.1.Atmos.H.264-G66.mkv'
+
+
+class TestResolveByEpisodeTitles:
+
+    def test_titles_in_file_names_pick_the_sibling_both_shapes_fit(self):
+        _seed_dark_matter()
+        keys = {(2, 1), (2, 2), (2, 3)}
+        assert tmdb.resolve_show_year_by_episodes('dark matter', keys) is None  # shape alone
+        files = {(2, 1): F.format(n=1, t='A.Quiet.Life'),
+                 (2, 2): F.format(n=2, t='A.Perfect.World'),
+                 (2, 3): F.format(n=3, t='Everything.Beautiful.Everything.Terrible')}
+        assert tmdb.resolve_show_year_by_episodes('dark matter', keys, files) == 2024
+
+    def test_the_other_sibling_is_picked_by_its_titles_too(self):
+        _seed_dark_matter()
+        keys = {(2, 1), (2, 2)}
+        files = {(2, 1): 'Dark.Matter.S02E01.Welcome.to.Your.New.Home.720p.mkv',
+                 (2, 2): 'Dark.Matter.S02E02.Kill.Them.All.720p.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('dark matter', keys, files) == 2015
+
+    def test_files_without_titles_stay_ambiguous(self):
+        _seed_dark_matter()
+        keys = {(2, 1), (2, 2)}
+        files = {(2, 1): 'Dark.Matter.S02E01.1080p.WEB-DL.mkv',
+                 (2, 2): 'Dark.Matter.S02E02.1080p.WEB-DL.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('dark matter', keys, files) is None
+
+    def test_one_coincidental_title_is_not_enough_for_several_files(self):
+        """Two titled files need two matches; one stray hit decides nothing."""
+        _seed_dark_matter()
+        keys = {(2, 1), (2, 2)}
+        files = {(2, 1): F.format(n=1, t='A.Quiet.Life'),
+                 (2, 2): 'Dark.Matter.S02E02.1080p.WEB-DL.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('dark matter', keys, files) is None
+
+    def test_both_siblings_matching_stays_ambiguous(self):
+        _seed_dark_matter()
+        keys = {(2, 7)}
+        files = {(2, 7): 'Dark.Matter.S02E07.The.Pyramid.1080p.mkv'}   # in 2024's title only
+        assert tmdb.resolve_show_year_by_episodes('dark matter', keys, files) == 2024
+        files = {(2, 7): 'Dark.Matter.S02E07.The.Pyramid.Is.Here.The.Pyramid.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('dark matter', keys, files) is None
+
+    def test_short_titles_never_count(self):
+        """A title like "Six" or "Nine" appears in too many file names."""
+        _seed_dark_matter()
+        keys = {(2, 5), (2, 6)}
+        files = {(2, 5): 'Dark.Matter.S02E05.Five.1080p.mkv',
+                 (2, 6): 'Dark.Matter.S02E06.Six.1080p.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('dark matter', keys, files) is None
+
+    def test_a_structural_unique_fit_is_unaffected_by_titles(self):
+        _seed_icarly_family()
+        files = {(1, 20): 'iCarly.S01E20.Anything.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('icarly', {(1, 20)}, files) == 2007
+
+
+class TestEpisodeTitleMatchIsPrecise:
+    """Reviewer probes: only the slot after SxxEyy counts, and a title that
+    is the show's name or a release tag proves nothing."""
+
+    def _family(self, e01_title, other='Whatever Happens'):
+        _seed_cache(shows={
+            'matlock (1986)': dict(_titled('Matlock', 1, {1: [e01_title, 'Second Episode']}),
+                                   status='Ended'),
+            'matlock (2024)': dict(_titled('Matlock', 2, {1: [other, 'Another One']}),
+                                   status='Returning Series'),
+        })
+
+    def _two(self, titles_1986):
+        _seed_cache(shows={
+            'matlock (1986)': dict(_titled('Matlock', 1, {1: titles_1986}), status='Ended'),
+            'matlock (2024)': dict(_titled('Matlock', 2, {1: ['Unrelated One', 'Unrelated Two']}),
+                                   status='Returning Series'),
+        })
+
+    def test_a_title_that_is_the_show_name_never_counts(self):
+        """Two files, each "titled" Matlock in the slot after the tag."""
+        self._two(['Matlock', 'Matlock'])
+        files = {(1, 1): 'Matlock.S01E01.Matlock.1080p.mkv',
+                 (1, 2): 'Matlock.S01E02.Matlock.1080p.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('matlock', {(1, 1), (1, 2)}, files) is None
+
+    def test_titles_made_only_of_release_tags_never_count(self):
+        self._two(['Extended', 'Hybrid'])
+        files = {(1, 1): 'Matlock.S01E01.EXTENDED.1080p.mkv',
+                 (1, 2): 'Matlock.S01E02.HYBRID.2160p.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('matlock', {(1, 1), (1, 2)}, files) is None
+
+    def test_the_same_files_do_match_when_the_titles_are_real(self):
+        """Control for the two above: the guards, not the fixture, decide."""
+        self._two(['Retribution Day', 'Second Chance'])
+        files = {(1, 1): 'Matlock.S01E01.Retribution.Day.1080p.mkv',
+                 (1, 2): 'Matlock.S01E02.Second.Chance.2160p.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('matlock', {(1, 1), (1, 2)}, files) == 1986
+
+    @pytest.mark.parametrize('name', [
+        'Matlock.S01E01E02.The.Big.Reveal.1080p.mkv',
+        'Matlock.S01.E01.The.Big.Reveal.1080p.mkv',
+        'Matlock.S01E01.The.Big.Reveal.1080p.mkv'])
+    def test_tag_styles_all_open_the_title_window(self, name):
+        self._family('The Big Reveal')
+        assert tmdb.resolve_show_year_by_episodes('matlock', {(1, 1)}, {(1, 1): name}) == 1986
+
+    def test_apostrophes_match_scene_spelling(self):
+        self._family("Isn't That a Paradox")
+        files = {(1, 1): 'Matlock.S01E01.Isnt.That.A.Paradox.1080p.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('matlock', {(1, 1)}, files) == 1986
+
+    def test_a_real_title_after_the_tag_still_matches(self):
+        self._family('The Big Reveal')
+        files = {(1, 1): 'Matlock.S01E01.The.Big.Reveal.1080p.WEB.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('matlock', {(1, 1)}, files) == 1986
+
+    def test_a_lone_file_needs_a_title_of_two_words(self):
+        _seed_cache(shows={
+            'matlock (1986)': dict(_titled('Matlock', 1, {1: ['Retribution', 'Second Episode']}),
+                                   status='Ended'),
+            'matlock (2024)': dict(_titled('Matlock', 2, {1: ['Another Thing', 'More Things']}),
+                                   status='Returning Series'),
+        })
+        files = {(1, 1): 'Matlock.S01E01.Retribution.1080p.WEB.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('matlock', {(1, 1)}, files) is None
+
+    def test_a_title_before_the_episode_tag_does_not_count(self):
+        self._family('The Big Reveal')
+        files = {(1, 1): 'The.Big.Reveal.Matlock.S01E01.1080p.WEB.mkv'}
+        assert tmdb.resolve_show_year_by_episodes('matlock', {(1, 1)}, files) is None
+
+
+class TestAttributedCopiesNeverDisplace:
+    """prod 2026-12-03: a yearless ITA/ENG pack attributed to Dark Matter
+    (2024) must not take S02E01-03 from the show's own copies."""
+
+    def test_a_pack_attributed_by_inference_fills_gaps_but_displaces_nothing(self):
+        from utils.library import _merge_show_group
+        groups = {}
+        own = {(2, 1): {'file': 'own1.mkv', '_folder_ep_count': 1},
+               (2, 2): {'file': 'own2.mkv', '_folder_ep_count': 1}}
+        _merge_show_group(groups, 'dark matter (2024)', 'Dark Matter', 2024, own, '/own')
+        pack = {(2, 1): {'file': 'ita1.mkv', '_folder_ep_count': 3, '_attributed_yearless': True},
+                (2, 3): {'file': 'ita3.mkv', '_folder_ep_count': 3, '_attributed_yearless': True}}
+        _merge_show_group(groups, 'dark matter (2024)', 'Dark Matter', None, pack, '/ita')
+        eps = groups['dark matter (2024)']['episodes']
+        assert eps[(2, 1)]['file'] == 'own1.mkv'     # not displaced
+        assert eps[(2, 3)]['file'] == 'ita3.mkv'     # gap filled
+
+    def test_an_ordinary_bigger_pack_still_displaces(self):
+        from utils.library import _merge_show_group
+        groups = {}
+        _merge_show_group(groups, 'x', 'X', 2020,
+                          {(1, 1): {'file': 'a.mkv', '_folder_ep_count': 1}}, '/a')
+        _merge_show_group(groups, 'x', 'X', 2020,
+                          {(1, 1): {'file': 'pack.mkv', '_folder_ep_count': 10}}, '/pack')
+        assert groups['x']['episodes'][(1, 1)]['file'] == 'pack.mkv'
+
+    def _own(self):
+        return {(2, 1): {'file': 'own1.mkv', '_folder_ep_count': 1},
+                (2, 2): {'file': 'own2.mkv', '_folder_ep_count': 1}}
+
+    def _ita(self):
+        return {(2, 1): {'file': 'ita1.mkv', '_folder_ep_count': 3, '_attributed_yearless': True},
+                (2, 3): {'file': 'ita3.mkv', '_folder_ep_count': 3, '_attributed_yearless': True}}
+
+    def test_scan_order_does_not_matter_inferred_folder_first(self):
+        from utils.library import _merge_show_group
+        groups = {}
+        _merge_show_group(groups, 'dm (2024)', 'Dark Matter', 2024, self._ita(), '/ita')
+        _merge_show_group(groups, 'dm (2024)', 'Dark Matter', 2024, self._own(), '/own')
+        eps = groups['dm (2024)']['episodes']
+        assert eps[(2, 1)]['file'] == 'own1.mkv'
+        assert eps[(2, 3)]['file'] == 'ita3.mkv'
+
+    @pytest.mark.parametrize('inferred_first', [True, False])
+    def test_the_card_path_is_the_shows_own_folder(self, inferred_first):
+        from utils.library import _merge_show_group
+        groups = {}
+        order = [(self._ita(), '/ita'), (self._own(), '/own')]
+        for eps, path in (order if inferred_first else reversed(order)):
+            _merge_show_group(groups, 'dm (2024)', 'Dark Matter', 2024, eps, path)
+        assert groups['dm (2024)']['path'] == '/own'
+
+    @pytest.mark.parametrize('inferred_first', [True, False])
+    def test_the_second_merge_site_agrees(self, inferred_first):
+        """_dedup_by_tmdb merges alias-titled items with the same rule."""
+        def item(title, eps):
+            return {'title': title, 'year': 2022, 'source': 'debrid', 'type': 'show',
+                    '_episodes': eps}
+        items = [item('Star Wars Andor', self._ita()), item('Andor', self._own())]
+        if not inferred_first:
+            items.reverse()
+        aliases = {'andor': {'star wars andor'}, 'star wars andor': {'andor'}}
+        result = LibraryScanner._dedup_by_tmdb(items, aliases)
+        assert len(result) == 1
+        assert result[0]['_episodes'][(2, 1)]['file'] == 'own1.mkv'
+        assert result[0]['_episodes'][(2, 3)]['file'] == 'ita3.mkv'
+
+    def test_two_inferred_copies_still_compare_by_pack_size_in_any_order(self):
+        from utils.library import _merge_show_group
+        small = {(2, 1): {'file': 'small.mkv', '_folder_ep_count': 1, '_attributed_yearless': True}}
+        pack = {(2, 1): {'file': 'pack.mkv', '_folder_ep_count': 10, '_attributed_yearless': True}}
+        for order in ((small, pack), (pack, small)):
+            groups = {}
+            for eps in order:
+                _merge_show_group(groups, 'x', 'X', 2024, dict(eps), '/p')
+            assert groups['x']['episodes'][(2, 1)]['file'] == 'pack.mkv'
+
+    def test_an_empty_own_folder_does_not_take_the_card_path(self):
+        from utils.library import _merge_show_group
+        groups = {}
+        _merge_show_group(groups, 'x', 'X', 2024, self._ita(), '/ita')
+        _merge_show_group(groups, 'x', 'X', 2024, {}, '/empty-own')
+        assert groups['x']['path'] == '/ita'
+        _merge_show_group(groups, 'x', 'X', 2024, self._own(), '/own')   # still hands over
+        assert groups['x']['path'] == '/own'
+
+    def test_a_populated_inferred_folder_beats_an_empty_marker_for_the_path(self):
+        from utils.library import _merge_show_group
+        groups = {}
+        _merge_show_group(groups, 'x', 'X', 2024, {}, '/empty')
+        _merge_show_group(groups, 'x', 'X', 2024, self._ita(), '/ita')
+        assert groups['x']['path'] == '/ita'
+        _merge_show_group(groups, 'x', 'X', 2024, self._own(), '/own')
+        assert groups['x']['path'] == '/own'
+
+    def test_an_empty_marker_item_is_not_the_shows_own_for_dedup_by_tmdb(self):
+        inferred = {'title': 'iCarly', 'year': 2021, '_norm_key': 'icarly (2021)', 'source': 'debrid',
+                    'type': 'show', '_episodes': self._ita(), 'path': '/ita'}
+        marker = {'title': 'iCarly Revival', 'year': None, 'source': 'debrid', 'type': 'show',
+                  '_episodes': {}, 'path': '/caching'}
+        aliases = {'icarly (2021)': {'icarly revival'}, 'icarly revival': {'icarly (2021)'}}
+        merged = LibraryScanner._dedup_by_tmdb([inferred, marker], aliases)
+        assert len(merged) == 1 and merged[0]['year'] == 2021
+
+    @pytest.mark.parametrize('inferred_first', [True, False])
+    @pytest.mark.parametrize('inferred_src', ['debrid', 'local'])
+    def test_the_imdb_dedup_site_agrees(self, inferred_first, inferred_src):
+        def item(title, eps, src, path):
+            for e in eps.values():
+                e['size_bytes'] = 9 if e.get('_attributed_yearless') else 1
+            return {'title': title, 'year': 2021, 'imdb_id': 'tt1', 'source': src, 'type': 'show',
+                    '_episodes': eps, 'path': path}
+        shows = [item('iCarly', self._ita(), inferred_src, '/ita'),
+                 item('iCarly Revival', self._own(), 'debrid', '/own')]
+        if not inferred_first:
+            shows.reverse()
+        _dedup_shows_by_external_id(shows)
+        assert len(shows) == 1
+        eps = shows[0]['_episodes']
+        if inferred_src == 'debrid':
+            assert eps[(2, 1)]['file'] == 'own1.mkv'
+            assert shows[0]['path'] == '/own'
+        assert eps[(2, 3)]['file'] == 'ita3.mkv'
+
+    @pytest.mark.parametrize('inferred_first', [True, False])
+    def test_dedup_by_tmdb_keeps_the_shows_own_title_year_and_folder(self, inferred_first):
+        def item(title, year, eps, path):
+            return {'title': title, 'year': year, 'source': 'debrid', 'type': 'show',
+                    '_episodes': eps, 'path': path}
+        items = [item('Star Wars Andor', 2022, self._ita(), '/ita'),
+                 item('Andor', None, self._own(), '/own')]
+        if not inferred_first:
+            items.reverse()
+        aliases = {'andor': {'star wars andor'}, 'star wars andor': {'andor'}}
+        merged = LibraryScanner._dedup_by_tmdb(items, aliases)[0]
+        assert (merged['title'], merged['path']) == ('Andor', '/own')
+
+    @pytest.mark.parametrize('rd_inferred', [True, False])
+    def test_rd_plus_torbox_merge_follows_the_same_rule(self, rd_inferred):
+        def item(eps, src, path):
+            return {'title': 'Dark Matter', 'year': 2024, 'source': 'debrid', 'type': 'show',
+                    'source_debrid': src, '_episodes': eps, 'path': path}
+        rd, tb = item(self._ita(), 'realdebrid', '/rd-ita'), item(self._own(), 'torbox', '/tb-own')
+        if not rd_inferred:
+            rd, tb = item(self._own(), 'realdebrid', '/rd-own'), item(self._ita(), 'torbox', '/tb-ita')
+        _m, shows = LibraryScanner._merge_alt_debrid_items([], [rd], [], [tb])
+        assert len(shows) == 1
+        card = shows[0]
+        assert card['_episodes'][(2, 1)]['file'] == 'own1.mkv'
+        assert card['_episodes'][(2, 3)]['file'] == 'ita3.mkv'
+        assert card['path'].endswith('-own') and card['has_alt_source']
+
+    def test_group_key_marks_an_attributed_folders_episodes(self):
+        _seed_icarly_family()
+        eps = {(1, 20): {'file': 'x.mkv'}}
+        _show_group_key('iCarly', None, {'icarly'}, eps)
+        assert eps[(1, 20)]['_attributed_yearless'] is True
+
+    def test_a_folder_with_a_year_is_not_marked(self):
+        eps = {(1, 20): {'file': 'x.mkv'}}
+        _show_group_key('iCarly', 2007, {'icarly'}, eps)
+        assert '_attributed_yearless' not in eps[(1, 20)]
+
+
+class TestGroupKeyUsesFileTitles:
+
+    def test_group_key_attributes_a_dark_matter_folder_by_titles(self):
+        _seed_dark_matter()
+        eps = {(2, 1): {'file': F.format(n=1, t='A.Quiet.Life')},
+               (2, 2): {'file': F.format(n=2, t='A.Perfect.World')}}
+        key, year = _show_group_key('Dark Matter', None, {'dark matter'}, eps)
+        assert (key, year) == ('dark matter (2024)', 2024)
+
+
+# ---------------------------------------------------------------------------
 # library._show_group_key / _stamp_reboot_identity / _show_norm
 # ---------------------------------------------------------------------------
 
