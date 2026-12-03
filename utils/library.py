@@ -2199,6 +2199,17 @@ def _sonarr_episode_has_file(client, series_id, cache):
     return result
 
 
+def _sonarr_series_has_files(series):
+    """True when Sonarr reports at least one episode file for the series."""
+    # Per-season only: the series-level count includes specials (season 0).
+    for sd in series.get('seasons') or []:
+        snum = sd.get('seasonNumber')
+        if snum is not None and snum > 0 and \
+                ((sd.get('statistics') or {}).get('episodeFileCount') or 0) > 0:
+            return True
+    return False
+
+
 def _sonarr_monitored_missing(series):
     """Monitored-aware missing-episode math for a single Sonarr series.
 
@@ -2241,7 +2252,36 @@ def _original_language(entry):
     return name or None
 
 
-def _apply_sonarr_monitored_filter(shows, degraded=None):
+def _clear_untracked_missing(show):
+    """A show Sonarr doesn't track has nothing "wanted": drop TMDB's count.
+
+    Set to None (unknown), not 0: 0 reads as "fully satisfied" to the stuck
+    list, which would drop a real stuck streak for a title we merely can't
+    place.  None is uncounted by Wanted and recovery and draws no pill."""
+    me = show.get('missing_episodes')
+    if isinstance(me, int) and me > 0:
+        show['missing_episodes'] = None
+
+
+def _adopt_sonarr_identities(fixes):
+    """Pin TMDB's cache to the show Sonarr says each folder is (see the
+    filter's ``identity_fixes``); the library shows it from the next scan."""
+    from utils.tmdb import adopt_show_identity
+    seen = set()
+    for key, tmdb_id, name in fixes or []:
+        if (key, tmdb_id) in seen:
+            continue
+        seen.add((key, tmdb_id))
+        try:
+            if adopt_show_identity(key, tmdb_id) is True:
+                logger.info(f"[library] '{key}' is Sonarr's '{name}' (TMDB {tmdb_id}), not "
+                            f"what TMDB's title search returned — corrected, shown right "
+                            f"from the next scan")
+        except Exception as e:
+            logger.warning(f"[library] Couldn't correct TMDB identity for '{key}': {e}")
+
+
+def _apply_sonarr_monitored_filter(shows, degraded=None, identity_fixes=None):
     """Rebase show missing-episode counts against Sonarr's monitored view.
 
     The TMDB-only math in ``_enrich_with_tmdb_cache`` counts every aired
@@ -2256,8 +2296,9 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
 
     Matching cascade (TMDB ID first since it's the only unambiguous
     identifier): cached-TMDB-ID under either the parsed folder title or
-    the enrichment-upgraded title → exact lowercase title (year-qualified
-    then plain) → ``_norm_for_matching`` fuzzy.  Collision-safe: if two
+    the enrichment-upgraded title → the show's IMDb ID against Sonarr's →
+    exact lowercase title (year-qualified then plain) →
+    ``_norm_for_matching`` fuzzy.  Collision-safe: if two
     Sonarr series share a lowercase or normalized title (common for
     reboots like "Magnum P.I." 1980 vs 2018, or international retitles),
     those title-level keys are marked ambiguous and skipped — TMDB ID
@@ -2270,9 +2311,12 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
         and so gap-fill can short-circuit rather than round-tripping
         Sonarr once per unmonitored season.
 
-    Shows without a Sonarr match (or when Sonarr is unreachable) keep
-    the TMDB-only calculation — it's conservative but preserves the
-    existing behavior for hand-imported libraries.
+    When Sonarr is unreachable or has no series at all, shows keep the
+    TMDB-only calculation (nothing is known).  With a readable series
+    list, a show Sonarr doesn't track — no match, or a title match whose
+    IMDb id conflicts — has its missing count cleared: nobody asked for
+    the rest of it (a misread folder such as "Pinguim" → Pororo showed
+    119 missing).  Libraries run without Sonarr are untouched.
 
     Returns the set of Sonarr series ids that matched a real library show,
     so ``_apply_sonarr_wanted_shows`` can inject ghosts only for the
@@ -2283,10 +2327,18 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
     series-list fetch fails (returns ``None`` — network/DNS error, not an
     empty library), ``'sonarr_series'`` is added so the scan payload can
     flag that wanted counts fell back to the inflated TMDB-only math.
+
+    ``identity_fixes`` is an optional list that collects ``(cache key,
+    Sonarr tmdbId, Sonarr title)`` for a show whose folder name IS a series
+    Sonarr tracks but whose TMDB enrichment renamed it to another show (a
+    yearless "Dark" searched to Dark Shadows), for ``_adopt_sonarr_identities``.
     """
     matched_ids = set()
     if not shows:
         return matched_ids
+    # The marker is per scan: never honor one carried over on a reused dict.
+    for show in shows:
+        show.pop('_sonarr_series_id', None)
     try:
         from utils.arr_client import get_download_service
         client, svc = get_download_service('show')
@@ -2304,11 +2356,15 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
         return matched_ids
 
     by_tmdb = {}
+    by_imdb = {}
     by_norm = {}
     by_title = {}
     norm_collisions = set()
     title_collisions = set()
     for s in series_list:
+        iid = s.get('imdbId')
+        if iid:
+            by_imdb.setdefault(iid, s)
         tid = s.get('tmdbId')
         if tid:
             # TMDB IDs are globally unique so a duplicate is a Sonarr
@@ -2363,6 +2419,18 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
             return by_norm[nk]
         return None
 
+    def _title_is_ambiguous(candidate, year):
+        """True when *candidate* names several Sonarr series: the show may
+        well be tracked, we just can't tell which series."""
+        if not candidate:
+            return False
+        keys = [candidate.lower()]
+        if year:
+            keys.append(f"{candidate} ({year})".lower())
+        nk = _norm_for_matching(candidate)
+        return (any(k in title_collisions for k in keys)
+                or bool(nk and nk in norm_collisions))
+
     for show in shows:
         # A release that could belong to either reboot sibling has no
         # identity to match — any series' counts would be a guess (it put a
@@ -2383,6 +2451,13 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
                 series = by_tmdb.get(tmdb_id)
                 if series:
                     break
+        by_title_only = False
+
+        # 1b) IMDb ID match — the same identity by another key, for a show
+        # whose TMDB-id lookup missed or whose title differs from Sonarr's
+        # (retitles, reboot siblings sharing a bare title).
+        if not series and show.get('imdb_id'):
+            series = by_imdb.get(show['imdb_id'])
 
         # 2/3) Title match (exact year-qualified → exact plain → fuzzy
         # norm), skipping any key shared by multiple Sonarr series.
@@ -2390,14 +2465,49 @@ def _apply_sonarr_monitored_filter(shows, degraded=None):
             for candidate in (title, parsed_title):
                 series = _title_match(candidate, year)
                 if series:
+                    by_title_only = True
                     break
 
         if not series:
+            # Sonarr is the authority here: a show it doesn't track was never
+            # asked for, so TMDB's whole-series episode count is not "wanted".
+            # (Unless several series share its name: then we can't tell.)
+            if not any(_title_is_ambiguous(c, year) for c in (title, parsed_title)):
+                _clear_untracked_missing(show)
             continue
 
         sid = series.get('id')
+        # A title match alone isn't identity: when both sides name an IMDb
+        # id and they differ, the folder was read as a different show than
+        # the series it shares a name with.  Such a show is not tracked, so
+        # it takes nothing from that series — no marker, counts, profile or
+        # language.  (An ID match that disagrees on IMDb is a data gap, not
+        # a misread.)
+        s_imdb, show_imdb = series.get('imdbId'), show.get('imdb_id')
+        if by_title_only and s_imdb and show_imdb and s_imdb != show_imdb:
+            s_name = _norm_for_matching(series.get('title') or '')
+            if (series.get('tmdbId') and s_name
+                    and _norm_for_matching(parsed_title) == s_name
+                    and _norm_for_matching(title) != s_name
+                    and (not year or year == series.get('year'))):
+                # The files on disk ARE this series, TMDB just named them
+                # something else: its wanted episodes are counted on the
+                # series, not as a ghost, and TMDB gets corrected.
+                if sid is not None:
+                    matched_ids.add(sid)
+                if identity_fixes is not None:
+                    fix_norm = _normalize_title(parsed_title)
+                    # Enrichment reads "<norm> (<year>)" before the bare key.
+                    for key in ([fix_norm, f"{fix_norm} ({year})"] if year else [fix_norm]):
+                        identity_fixes.append((key, series['tmdbId'], series.get('title')))
+            _clear_untracked_missing(show)
+            continue
         if sid is not None:
             matched_ids.add(sid)
+        if sid is not None:
+            # Marks the show as one Sonarr tracks; Wanted season recovery
+            # buys nothing for a show without it.
+            show['_sonarr_series_id'] = sid
         if series.get('qualityProfileId'):
             # Wanted recovery only adds releases this profile allows.
             show['_profile_id'] = series['qualityProfileId']
@@ -2531,6 +2641,13 @@ def _apply_sonarr_wanted_shows(shows, matched_ids, pending=None, degraded=None):
         if imdb_id and imdb_id in existing_imdb_ids:
             continue
         if (norm, year) in existing_keys:
+            continue
+
+        # Radarr's ``hasFile`` equivalent: a series Sonarr already holds
+        # files for isn't "fully absent".  Its files are on disk under some
+        # card (possibly one TMDB named differently), so a ghost would be a
+        # second card and send recovery to re-buy S01E01.
+        if _sonarr_series_has_files(s):
             continue
 
         missing, monitored_total, unmonitored_nums = _sonarr_monitored_missing(s)
@@ -4715,8 +4832,13 @@ class LibraryScanner:
             # flipping the whole TB library to "Wanted" hourly.
             if tb_incomplete:
                 if self._last_tb_movies is not None or self._last_tb_shows is not None:
-                    tb_movies = self._union_tb_items(self._last_tb_movies or [], tb_movies)
-                    tb_shows = self._union_tb_items(self._last_tb_shows or [], tb_shows)
+                    # Deep-copy, as the complete-scan branch does: the stages
+                    # below mutate items, and sharing the baseline dicts
+                    # corrupted it (stripped episodes, stale Sonarr marker).
+                    tb_movies = self._union_tb_items(
+                        copy.deepcopy(self._last_tb_movies or []), tb_movies)
+                    tb_shows = self._union_tb_items(
+                        copy.deepcopy(self._last_tb_shows or []), tb_shows)
                     logger.warning(
                         "[library] TB scan incomplete (rate-limited/timeout) — "
                         "merged partial over last-good TB set (%d movies, %d shows) "
@@ -5051,8 +5173,10 @@ class LibraryScanner:
         # unmonitored) don't report 100s of "missing" episodes the user
         # never asked to track.  Also surfaces unmonitored season numbers
         # to the UI and to gap-fill so neither invents phantom work.
+        identity_fixes = []
         matched_series_ids = _apply_sonarr_monitored_filter(
-            shows, degraded=arr_degraded)
+            shows, degraded=arr_degraded, identity_fixes=identity_fixes)
+        _adopt_sonarr_identities(identity_fixes)
 
         # Inject ghost entries for Sonarr-monitored series with no episode
         # on disk yet — the TV mirror of the Radarr wanted-movie injection
@@ -7077,10 +7201,27 @@ class LibraryScanner:
         # recovery keeps first claim on the shared TB budget.  Sorted by
         # missing-count descending so the biggest gaps drain first.
         if tb_ok and wanted_season_recovery_enabled():
+            # With Sonarr managing shows, only a show it tracks may be
+            # bought for.  A folder TMDB misread as another show (a
+            # Portuguese "Pinguim" release of The Penguin became Pororo)
+            # has no series, and its TMDB episode count is not something
+            # anyone asked for.  Fail closed if Sonarr's state is unknown.
+            try:
+                from utils.arr_client import get_download_service
+                sonarr_manages = get_download_service('show')[1] == 'sonarr'
+            except Exception:
+                sonarr_manages = True
             season_targets = []
             for s in shows:
                 if s.get('source') == 'wanted':
                     continue  # ghosts are handled above
+                if sonarr_manages and s.get('_sonarr_series_id') is None:
+                    # not a series Sonarr tracks
+                    if (isinstance(s.get('missing_episodes'), int)
+                            and s['missing_episodes'] > 0 and s.get('imdb_id')):
+                        logger.info(f"[library] Wanted recovery skips '{s.get('title')}': "
+                                    f"Sonarr doesn't track it as this show")
+                    continue
                 if s.get('_ambiguous_reboot'):
                     continue  # imdb_id is a sibling guess — never probe on it
                 if not s.get('imdb_id'):

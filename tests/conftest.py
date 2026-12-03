@@ -115,6 +115,9 @@ def _isolate_env_and_resolver():
     saved_env = dict(os.environ)
     saved_written = dict(config_resolve._WRITTEN)
     saved_current = dict(config_resolve._CURRENT)
+    # A developer's own arr settings must not reach the code under test.
+    for _k in ('SONARR_URL', 'SONARR_API_KEY', 'RADARR_URL', 'RADARR_API_KEY'):
+        os.environ.pop(_k, None)
     yield
     os.environ.clear()
     os.environ.update(saved_env)
