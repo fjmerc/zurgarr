@@ -1378,3 +1378,100 @@ class TestBackgroundPopulate:
                     break
             time.sleep(0.05)
         # Just verify no crash — the guard prevented double-run
+
+
+# ---------------------------------------------------------------------------
+# Pinned identity (an authority such as Sonarr says which show a name is)
+# ---------------------------------------------------------------------------
+
+class TestAdoptShowIdentity:
+    """prod 2026-12-03: yearless "Dark" resolved to Dark Shadows (1966) on
+    TMDB's search; Sonarr tracks the 2017 German show."""
+
+    def _show_api(self, name, imdb):
+        return {'name': name, 'overview': '', 'poster_path': '/p.jpg', 'status': 'Ended',
+                'external_ids': {'imdb_id': imdb}, 'seasons': []}
+
+    def test_rewrites_the_yearless_entry_to_the_given_show(self, monkeypatch):
+        tmdb._save_cache({'shows': {'dark': {'tmdb_id': 2883, 'title': 'Dark Shadows',
+                                             'imdb_id': 'tt0059978', 'cached_at': 'x'}}})
+        _mock_api(monkeypatch, {'/tv/70523': self._show_api('Dark', 'tt5753856')})
+        assert tmdb.adopt_show_identity('dark', 70523) is True
+        entry = tmdb._load_cache()['shows']['dark']
+        assert (entry['tmdb_id'], entry['imdb_id'], entry['title']) == (70523, 'tt5753856', 'Dark')
+        assert entry['pinned'] is True
+
+    def test_reuses_a_cached_entry_without_calling_the_api(self, monkeypatch):
+        from datetime import datetime, timezone
+        good = {'tmdb_id': 70523, 'title': 'Dark', 'imdb_id': 'tt5753856', 'cast': [],
+                'cached_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}
+        tmdb._save_cache({'shows': {'dark': {'tmdb_id': 2883, 'title': 'Dark Shadows'},
+                                    'dark (2017)': good}})
+        monkeypatch.setattr(tmdb, '_api_get',
+                            lambda *a, **k: pytest.fail('should not call TMDB'))
+        assert tmdb.adopt_show_identity('dark', 70523) is True
+        assert tmdb._load_cache()['shows']['dark']['tmdb_id'] == 70523
+
+    def test_unknown_to_tmdb_changes_nothing(self, monkeypatch):
+        tmdb._save_cache({'shows': {'dark': {'tmdb_id': 2883, 'title': 'Dark Shadows'}}})
+        _mock_api(monkeypatch, {})
+        assert tmdb.adopt_show_identity('dark', 70523) is False
+        assert tmdb._load_cache()['shows']['dark']['tmdb_id'] == 2883
+
+    def test_a_stale_pinned_entry_is_refetched_by_id_not_searched(self, monkeypatch):
+        tmdb._save_cache({'shows': {'dark': {
+            'tmdb_id': 70523, 'title': 'Dark', 'pinned': True,
+            'cached_at': '2020-01-01T00:00:00+00:00'}}})
+        calls = []
+
+        def _fake_get(path, params=None):
+            calls.append(path)
+            if path.startswith('/search/'):
+                return {'results': [{'id': 2883, 'name': 'Dark Shadows'}]}
+            if path.startswith('/tv/70523'):
+                return self._show_api('Dark', 'tt5753856')
+            return None
+        monkeypatch.setattr(tmdb, '_api_get', _fake_get)
+        info = tmdb.get_show_info('Dark')
+        assert info['tmdb_id'] == 70523
+        assert not any(c.startswith('/search/') for c in calls)
+        assert tmdb._load_cache()['shows']['dark']['pinned'] is True
+
+    def test_a_stale_cached_entry_is_not_re_stamped_fresh(self, monkeypatch):
+        stale = {'tmdb_id': 70523, 'title': 'Dark', 'cast': [], 'seasons': [],
+                 'cached_at': '2026-01-01T00:00:00+00:00'}
+        tmdb._save_cache({'shows': {'dark (2017)': stale}})
+        calls = []
+
+        def _fake_get(path, params=None):
+            calls.append(path)
+            return self._show_api('Dark', 'tt5753856') if path.startswith('/tv/70523') else None
+        monkeypatch.setattr(tmdb, '_api_get', _fake_get)
+        assert tmdb.adopt_show_identity('dark', 70523) is True
+        assert '/tv/70523' in calls   # fetched fresh, not copied from the stale entry
+
+    def test_adopting_twice_reports_unchanged(self, monkeypatch):
+        tmdb._save_cache({'shows': {}})
+        _mock_api(monkeypatch, {'/tv/70523': self._show_api('Dark', 'tt5753856')})
+        assert tmdb.adopt_show_identity('dark', 70523) is True
+        assert tmdb.adopt_show_identity('dark', 70523) == 'unchanged'
+
+    def test_a_pinned_bare_entry_is_not_copied_into_another_years_key(self, monkeypatch):
+        tmdb._save_cache({'shows': {'dark': {
+            'tmdb_id': 70523, 'title': 'Dark', 'first_air_date': '2017-12-01', 'pinned': True,
+            'cached_at': '2020-01-01T00:00:00+00:00'}}})
+        calls = []
+
+        def _fake_get(path, params=None):
+            calls.append(path)
+            if path.startswith('/search/tv'):
+                return {'results': [{'id': 999, 'name': 'Dark', 'first_air_date': '2021-01-01'}]}
+            if path.startswith('/tv/999'):
+                return self._show_api('Dark', 'tt9999999')
+            return None
+        monkeypatch.setattr(tmdb, '_api_get', _fake_get)
+        info = tmdb.get_show_info('Dark', 2021)
+        assert info['tmdb_id'] == 999
+        cache = tmdb._load_cache()['shows']
+        assert not cache['dark (2021)'].get('pinned')
+        assert cache['dark']['pinned'] is True

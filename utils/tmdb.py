@@ -604,17 +604,32 @@ def get_show_info(title, year=None):
         if entry and _is_fresh(entry) and _has_current_schema(entry):
             return _format_show(entry)
 
-    # Cache miss or schema migration — fetch from TMDB (fallback_no_year=True
-    # because folder years are unreliable and this path is only for
-    # poster/metadata caching)
-    search = search_show(title, year, fallback_no_year=True)
-    if not search:
-        return None
+    # A pinned entry (see adopt_show_identity) is refreshed by its TMDB id —
+    # searching the title again would re-pick the wrong show.
+    # Only at its own key: a pinned bare entry served to a dated lookup
+    # (the drift fallback) is not that year's show.
+    with _cache_lock:
+        exact = _load_cache().get('shows', {}).get(store_key)
+    pinned_id = (entry.get('tmdb_id')
+                 if entry and entry.get('pinned') and exact is not None
+                 and exact.get('tmdb_id') == entry.get('tmdb_id') else None)
+    if pinned_id:
+        tmdb_id = pinned_id
+    else:
+        # Cache miss or schema migration — fetch from TMDB
+        # (fallback_no_year=True because folder years are unreliable and
+        # this path is only for poster/metadata caching)
+        search = search_show(title, year, fallback_no_year=True)
+        if not search:
+            return None
+        tmdb_id = search['tmdb_id']
 
-    metadata = get_show_metadata(search['tmdb_id'])
+    metadata = get_show_metadata(tmdb_id)
     if not metadata:
         return None
 
+    if pinned_id:
+        metadata['pinned'] = True
     metadata['cached_at'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
 
     with _cache_lock:
@@ -623,6 +638,40 @@ def get_show_info(title, year=None):
         _save_cache(cache)
 
     return _format_show(metadata)
+
+
+def adopt_show_identity(norm_key, tmdb_id):
+    """Make the cache entry at *norm_key* TMDB show *tmdb_id*, and pin it.
+
+    For when an authority (Sonarr) says which show a name is and TMDB's
+    title search picked another: yearless "Dark" searched to Dark Shadows
+    (1966), while the library's Dark is the 2017 series.  A pinned entry is
+    refreshed by id, so the periodic re-fetch can't undo this.  Reuses an
+    fresh entry already cached for the id; otherwise fetches it.  Returns
+    True when it changed the key, ``'unchanged'`` when the key was already
+    pinned to that show, False when TMDB couldn't supply it.
+    """
+    if not _get_api_key():
+        return False
+    with _cache_lock:
+        section = _load_cache().get('shows', {})
+        current = section.get(norm_key)
+        if current and current.get('tmdb_id') == tmdb_id and current.get('pinned'):
+            return 'unchanged'
+        source = next((dict(e) for e in section.values()
+                       if isinstance(e, dict) and e.get('tmdb_id') == tmdb_id
+                       and _has_current_schema(e) and _is_fresh(e)), None)
+    if source is None:
+        source = get_show_metadata(tmdb_id)
+        if not source:
+            return False
+    source['pinned'] = True
+    source['cached_at'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    with _cache_lock:
+        cache = _load_cache()
+        cache.setdefault('shows', {})[norm_key] = source
+        _save_cache(cache)
+    return True
 
 
 def get_movie_info(title, year=None):
