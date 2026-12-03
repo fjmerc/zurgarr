@@ -1057,17 +1057,24 @@ def _merge_show_group(show_groups, key, title, year, episodes, path):
       - If ``key`` is not in ``show_groups``, insert a fresh entry.
       - Otherwise, union the incoming ``episodes`` dict into the
         stored one, preferring per-season higher ``_folder_ep_count``
-        on key collisions (season-pack > individual-episode grabs).
+        on key collisions (season-pack > individual-episode grabs) —
+        except that a copy from a yearless release placed under a
+        reboot-family show by inference (``_attributed_yearless``) never
+        holds a slot against one of the show's own (``_displaces_copy``).
       - Swap ``path`` to the new folder when its episode count
         (``len(episodes)``) is strictly greater than the stored
         folder's BEFORE-merge count.  Empty marker (len 0) loses to
         any populated folder; equal counts keep the first-seen path
-        for stability.
+        for stability.  A folder placed only by inference never takes
+        the path from the show's own folder, and the show's own (non-empty)
+        folder takes it back from one (tracked by ``_path_inferred``).
       - Prefer the title carrying a year over a no-year title.  On
         no-year tie, prefer title-cased over lower-cased capitalisation.
 
     Mutates ``show_groups`` in place.  Returns nothing.
     """
+    inferred = bool(episodes) and all(
+        isinstance(i, dict) and i.get('_attributed_yearless') for i in episodes.values())
     if key not in show_groups:
         show_groups[key] = {
             'title': title,
@@ -1075,6 +1082,8 @@ def _merge_show_group(show_groups, key, title, year, episodes, path):
             'episodes': dict(episodes),
             'path': path,
         }
+        if inferred:
+            show_groups[key]['_path_inferred'] = True
         return
 
     existing = show_groups[key]['episodes']
@@ -1082,10 +1091,21 @@ def _merge_show_group(show_groups, key, title, year, episodes, path):
     for ep_key, ep_info in episodes.items():
         if ep_key not in existing:
             existing[ep_key] = ep_info
-        elif ep_info.get('_folder_ep_count', 1) > existing[ep_key].get('_folder_ep_count', 1):
+        elif _displaces_copy(ep_info, existing[ep_key]):
             existing[ep_key] = ep_info
-    if len(episodes) > existing_count_before:
+    # The card's path belongs to the show's own folders: a folder placed
+    # only by inference never takes it, and one of the show's own takes it
+    # back from such a folder.
+    if not inferred and episodes and (len(episodes) > existing_count_before
+                                      or show_groups[key].get('_path_inferred')):
         show_groups[key]['path'] = path
+        show_groups[key].pop('_path_inferred', None)
+    elif inferred and len(episodes) > existing_count_before and (
+            show_groups[key].get('_path_inferred') or existing_count_before == 0):
+        # Bigger inferred folder beats a smaller inferred one; any populated
+        # folder beats an empty marker (as before).
+        show_groups[key]['path'] = path
+        show_groups[key]['_path_inferred'] = True
     if year and not show_groups[key]['year']:
         show_groups[key]['year'] = year
         show_groups[key]['title'] = title
@@ -1107,6 +1127,32 @@ def _show_collision_bases():
         return set()
 
 
+def _displaces_copy(new, old):
+    """Should episode copy *new* replace the already-held copy *old*?
+
+    The bigger folder (a season pack) wins, except when exactly one of the
+    two comes from a yearless release we only attributed to a reboot-family
+    show by inference: that copy may fill a gap but never holds a slot
+    against one of the show's own, whichever order the folders were
+    scanned in (the prefer-debrid identity check refuses a yearless
+    release, so letting it hold the slot would switch that off).  Two
+    inferred copies, or two of the show's own, compare by folder size.
+    """
+    new_inferred = bool(new.get('_attributed_yearless'))
+    old_inferred = bool(old.get('_attributed_yearless'))
+    if new_inferred != old_inferred:
+        return old_inferred
+    return new.get('_folder_ep_count', 1) > old.get('_folder_ep_count', 1)
+
+
+def _all_inferred(item):
+    """True when every episode of the show item came from a yearless release
+    placed under a reboot-family show by inference."""
+    eps = item.get('_episodes')
+    return bool(eps) and isinstance(eps, dict) and all(
+        isinstance(i, dict) and i.get('_attributed_yearless') for i in eps.values())
+
+
 def _show_group_key(title, year, collision_bases, episodes):
     """Return ``(group_key, year)`` for a scanned show folder.
 
@@ -1118,6 +1164,11 @@ def _show_group_key(title, year, collision_bases, episodes):
     when that fails it stays on the ambiguous bare key — downstream treats
     bare-key collision items as identity-unknown and excludes them from
     symlink creation rather than linking content into the wrong show.
+
+    The release's file names break a tie the episode shape can't (their
+    episode titles against each sibling's).  When a year is attributed this
+    way, the caller's *episodes* dicts are marked ``_attributed_yearless``:
+    those copies may fill gaps but never displace the show's own.
     """
     norm = _normalize_title(title)
     if norm not in collision_bases:
@@ -1125,14 +1176,20 @@ def _show_group_key(title, year, collision_bases, episodes):
     if not year:
         try:
             from utils.tmdb import resolve_show_year_by_episodes
-            year = resolve_show_year_by_episodes(norm, episodes.keys())
+            year = resolve_show_year_by_episodes(
+                norm, episodes.keys(),
+                files={k: (v or {}).get('file') for k, v in episodes.items()
+                       if isinstance(v, dict)})
         except Exception as e:
             logger.debug("[library] episode-shape year resolve failed for %r: %s", norm, e)
             year = None
         if year:
             logger.debug(
                 "[library] reboot family %r: yearless release attributed to "
-                "(%s) by episode shape", norm, year)
+                "(%s) by episode shape or titles", norm, year)
+            for info in episodes.values():
+                if isinstance(info, dict):
+                    info['_attributed_yearless'] = True
     if year:
         return f"{norm} ({year})", year
     return norm, None
@@ -2775,6 +2832,9 @@ def _dedup_shows_by_external_id(shows):
         src = s.get('source', '')
         src_rank = {'both': 0, 'local': 1, 'debrid': 2}.get(src, 3)
         return (
+            # A release placed under this show only by inference never
+            # lends the card its folder or title over one of the show's own.
+            1 if (s.get('source') != 'local' and _all_inferred(s)) else 0,
             0 if _has_sonarr_filter(s) else 1,
             src_rank,
             0 if s.get('year') else 1,
@@ -2789,6 +2849,16 @@ def _dedup_shows_by_external_id(shows):
             return int(info.get('size_bytes') or 0)
         except (TypeError, ValueError):
             return 0
+
+    def _wins_slot(new, new_src, old):
+        # Inferred-by-yearless copies (debrid only; local folders carry the
+        # flag harmlessly) never hold a slot against the show's own;
+        # otherwise the larger file wins.
+        new_inf = bool(new.get('_attributed_yearless')) and new_src != 'local'
+        old_inf = bool(old.get('_attributed_yearless')) and old.get('source') != 'local'
+        if new_inf != old_inf:
+            return old_inf
+        return _episode_size(new) > _episode_size(old)
 
     def _resolve_merged_source(group):
         sources = {s.get('source') for s in group if s.get('source')}
@@ -2859,7 +2929,7 @@ def _dedup_shows_by_external_id(shows):
                     info = dict(ep_info)
                     info['source'] = src
                     merged_eps[ep_key] = info
-                elif _episode_size(ep_info) > _episode_size(existing):
+                elif _wins_slot(ep_info, src, existing):
                     info = dict(ep_info)
                     info['source'] = _combine_ep_source(existing.get('source'), src)
                     merged_eps[ep_key] = info
@@ -4577,8 +4647,21 @@ class LibraryScanner:
                 a_norm = LibraryScanner._normalize_episodes_for_merge(a_eps)
                 if a_norm:
                     for ek, ev in a_norm.items():
-                        merged_eps.setdefault(ek, ev)
+                        # Primary wins on dupes, except an inferred copy of
+                        # the primary gives way to one of the show's own.
+                        if ek not in merged_eps or (
+                                merged_eps[ek].get('_attributed_yearless')
+                                and not ev.get('_attributed_yearless')):
+                            merged_eps[ek] = ev
                     primary_show_keys[k]['_episodes'] = merged_eps
+                    prim = primary_show_keys[k]
+                    if _all_inferred({'_episodes': p_eps}) and not _all_inferred(it):
+                        # The primary only holds yearless inferred releases:
+                        # the card's folder and source badge are the alt's.
+                        alt_src = prim.get('source_debrid')
+                        prim['path'] = it.get('path', prim.get('path'))
+                        prim['source_debrid'] = it.get('source_debrid')
+                        prim['alt_source_debrid'] = alt_src
                     unique_seasons = {s for s, _e in merged_eps} if merged_eps else set()
                     primary_show_keys[k]['seasons'] = len(unique_seasons)
                     primary_show_keys[k]['episodes'] = len(merged_eps)
@@ -4693,6 +4776,11 @@ class LibraryScanner:
             films = [item for item in group
                      if not _is_extras_release(os.path.basename(item.get('path') or ''))]
             films = films or group
+            # A release placed under this show only by inference never
+            # lends the card its title, year or folder when another item
+            # of the show's own is there.
+            films = [i for i in films
+                     if i.get('_episodes') and not _all_inferred(i)] or films
             best = films[0]
             for item in films[1:]:
                 if item.get('year') and not best.get('year'):
@@ -4730,7 +4818,7 @@ class LibraryScanner:
                     for ep_key, ep_info in item.get('_episodes', {}).items():
                         if ep_key not in merged_eps:
                             merged_eps[ep_key] = ep_info
-                        elif ep_info.get('_folder_ep_count', 1) > merged_eps[ep_key].get('_folder_ep_count', 1):
+                        elif _displaces_copy(ep_info, merged_eps[ep_key]):
                             merged_eps[ep_key] = ep_info
                 merged['_episodes'] = merged_eps
                 merged['seasons'] = len({ek[0] for ek in merged_eps})

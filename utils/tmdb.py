@@ -1136,7 +1136,7 @@ def _year_collision_bases(section):
 _ENDED_STATUSES = frozenset({'Ended', 'Canceled'})
 
 
-def resolve_show_year_by_episodes(base_norm, ep_keys):
+def resolve_show_year_by_episodes(base_norm, ep_keys, files=None):
     """Attribute a yearless release in a reboot family by episode shape.
 
     Given a bare collision base (e.g. ``icarly``) and the release's
@@ -1156,6 +1156,11 @@ def resolve_show_year_by_episodes(base_norm, ep_keys):
     Specials (season 0, never cached) and synthetic keys for files
     without SxxEyy (episode 1000+N) are ignored — no sibling can cover
     them, so they would make every release carrying one ambiguous.
+
+    When several siblings fit, *files* (``{(season, episode): file name}``,
+    optional) breaks the tie by episode title: file names often carry it
+    (``…S02E01.A.Quiet.Life.1080p…``), and two runs rarely share titles.
+    See ``_pick_by_episode_titles``.
     """
     ep_keys = {k for k in (ep_keys or ())
                if k[0] != 0 and not (isinstance(k[1], int) and k[1] >= 1000)}
@@ -1167,6 +1172,7 @@ def resolve_show_year_by_episodes(base_norm, ep_keys):
     pattern = re.compile(r'^' + re.escape(base_norm) + r'\s+\((\d{4})\)$')
     today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
     fits = []
+    titles = {}   # year -> {(season, episode): title}, for the tie-break
     for norm_title, entry in cache.get('shows', {}).items():
         m = pattern.match(norm_title)
         if not m:
@@ -1175,6 +1181,8 @@ def resolve_show_year_by_episodes(base_norm, ep_keys):
         for s in entry.get('seasons', []):
             snum = s.get('number')
             for ep in s.get('episodes', []):
+                if ep.get('title'):
+                    titles.setdefault(int(m.group(1)), {})[(snum, ep.get('number'))] = ep['title']
                 # A release cannot contain unaired episodes — counting
                 # announced-but-unaired ones would let a sibling claim
                 # coverage it doesn't really have yet.
@@ -1188,7 +1196,84 @@ def resolve_show_year_by_episodes(base_norm, ep_keys):
             unknown = {k for k in unknown if k[0] is None or k[0] < last_known}
         if not unknown:
             fits.append(int(m.group(1)))
-    return fits[0] if len(fits) == 1 else None
+    if len(fits) == 1:
+        return fits[0]
+    if len(fits) > 1 and files:
+        return _pick_by_episode_titles(fits, titles, ep_keys, files,
+                                       set(re.findall(r'[a-z0-9]+', base_norm)))
+    return None
+
+
+_TITLE_MIN_CHARS = 6   # shorter titles ("Six", "Home") turn up in too many names
+_EP_TAG = re.compile(r's\d{1,3}(?:e\d{1,3})+')
+# Release-tag words that scene names put right after SxxEyy, in the slot an
+# episode title would take; a title made only of these proves nothing.
+_TAG_WORDS = frozenset({
+    'hybrid', 'extended', 'proper', 'repack', 'remastered', 'internal', 'limited',
+    'uncut', 'unrated', 'dubbed', 'subbed', 'webrip', 'bluray', 'remux', 'atmos',
+    'italian', 'english', 'french', 'german', 'spanish', 'multi', 'complete',
+})
+
+
+def _name_tokens(text):
+    # Apostrophes drop out rather than split ("Isn't" -> "isnt", as scene
+    # names write it).
+    return re.findall(r'[a-z0-9]+', (text or '').lower().replace("'", '').replace('\u2019', ''))
+
+
+def _title_window(name_tokens):
+    """Everything after the SxxEyy tag (``S02E01``, ``S02E01E02``, or ``S02``
+    ``E01`` written apart), where a scene name puts the episode title;
+    before it is the show name.  It runs to the end of the name, so release
+    tags and the extension sit in it too: ``_TAG_WORDS`` keeps tag-only
+    "titles" from counting."""
+    for i, t in enumerate(name_tokens):
+        if _EP_TAG.fullmatch(t) or (re.fullmatch(r's\d{1,3}', t)
+                                    and i + 1 < len(name_tokens)
+                                    and re.fullmatch(r'e\d{1,3}', name_tokens[i + 1])):
+            j = i + 1
+            while j < len(name_tokens) and re.fullmatch(r'e\d{1,3}', name_tokens[j]):
+                j += 1
+            return name_tokens[j:]
+    return []
+
+
+def _title_in_name(title, name_tokens, show_tokens=frozenset(), min_words=1):
+    """True when *title*'s words appear in order, back to back, in the part
+    of the name after the episode tag.  A title made only of the show's own
+    name or release tags (a pilot named after the show) never counts."""
+    t = _name_tokens(title)
+    if (len(t) < min_words or len(''.join(t)) < _TITLE_MIN_CHARS
+            or set(t) <= (_TAG_WORDS | show_tokens)):
+        return False
+    window = _title_window(name_tokens)
+    n = len(t)
+    return any(window[i:i + n] == t for i in range(len(window) - n + 1))
+
+
+def _pick_by_episode_titles(fits, titles, ep_keys, files, show_tokens=frozenset()):
+    """The one sibling in *fits* whose episode titles show up in the file
+    names, or None.
+
+    A sibling scores a point per file whose name contains that sibling's
+    title for the same (season, episode) after the episode tag.  It wins
+    only with at least ``min(2, files seen)`` points and when no other
+    sibling scores at all, so two runs that both match, or a lone stray
+    hit among several files, stays ambiguous rather than guessed.
+    """
+    names = {k: _name_tokens(files.get(k)) for k in ep_keys if files.get(k)}
+    if not names:
+        return None
+    # One file deciding alone must match on at least two words: a single
+    # long word is too easily a tag or a name in the same slot.
+    min_words = 2 if len(names) == 1 else 1
+    score = {y: sum(1 for k, toks in names.items()
+                    if _title_in_name(titles.get(y, {}).get(k), toks, show_tokens, min_words))
+             for y in fits}
+    leaders = [y for y, n in score.items() if n > 0]
+    if len(leaders) != 1:
+        return None
+    return leaders[0] if score[leaders[0]] >= min(2, len(names)) else None
 
 
 # ---------------------------------------------------------------------------
