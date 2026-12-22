@@ -134,6 +134,14 @@ def mount_answers(mount):
         return False
 
 
+def mount_still_up(pair):
+    """Whether the fast lane is still mounted where *pair* (from
+    ``mount_pair``) says and answers.  ``mount_answers`` alone isn't enough
+    once a pass is under way: after an unmount the empty folder left behind
+    still answers."""
+    return mount_pair() == pair and mount_answers(pair[1])
+
+
 def repair_target(target):
     """The TorBox-mount target for a fast-lane link *target* whose file
     TorBox's mount has, else None.  For links stranded outside the lane — it

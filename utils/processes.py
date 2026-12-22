@@ -61,6 +61,11 @@ def register_process(handler, process_name, key_type=None):
         })
 
 
+def is_shutting_down():
+    """True once shutdown began — the debrid mounts are about to go away."""
+    return _shutting_down
+
+
 def shutdown_all_processes(logger):
     global _shutting_down
     _shutting_down = True

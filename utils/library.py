@@ -1514,6 +1514,38 @@ def _mount_has_content(mount_real, flat=False):
         return False
 
 
+def _target_missing(path):
+    """True only when the filesystem says *path* isn't there.  Any other error
+    (a dropped mount's ENOTCONN, a throttled read's EIO) says nothing about
+    the file, whereas ``os.path.exists`` reports those as missing too."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def link_target_gone(check_path, mount_answers_now):
+    """Whether a link's target may be treated as gone, asked right before the
+    link is deleted.
+
+    Returns ``True`` (gone), ``False`` (there, or can't tell) or ``None`` (its
+    mount no longer answers, or zurgarr is shutting down — the caller must
+    stop deleting that mount's links).  A mount can drop in the middle of a
+    pass, which makes every target look missing, so a health check from the
+    start of the pass isn't enough.  The target is looked up again after the
+    health check in case the mount went away and came back in between.
+    """
+    from utils.processes import is_shutting_down
+    if not _target_missing(check_path):
+        return False
+    if is_shutting_down() or not mount_answers_now():
+        return None
+    return _target_missing(check_path)
+
+
 def _build_season_data(episodes_dict, default_source='debrid'):
     """Build sorted season_data list from an episodes dict.
 
@@ -8860,11 +8892,12 @@ class LibraryScanner:
         # fine), so a global "any mount up" check is not enough: the per-symlink
         # deletion below must skip symlinks routed to an unhealthy mount.  The
         # TB mount is flat (no category dirs); RD/Zurg is categorized.
-        mount_health = {
-            _m: (fast_lane.mount_answers(_m) if fast_pair and _m == fast_pair[1]
-                 else _mount_has_content(_m, flat=(_m == tb_real)))
-            for _p, _m in debrid_pair_list
-        }
+        def _healthy(_m):
+            if fast_pair and _m == fast_pair[1]:
+                return fast_lane.mount_still_up(fast_pair)
+            return _mount_has_content(_m, flat=(_m == tb_real))
+
+        mount_health = {_m: _healthy(_m) for _p, _m in debrid_pair_list}
         if not any(mount_health.values()):
             logger.debug("[library] No debrid mount has content — "
                          "skipping broken symlink cleanup")
@@ -8938,7 +8971,18 @@ class LibraryScanner:
                                 # symlinks (the TB-throttle symlink-thrash bug).
                                 if not mount_health.get(matched_mount, False):
                                     continue
-                                if not os.path.exists(check_path):
+                                gone = link_target_gone(
+                                    check_path, lambda: _healthy(matched_mount))
+                                if gone is None:
+                                    # The mount dropped during this pass: keep
+                                    # the rest of its links.
+                                    mount_health[matched_mount] = False
+                                    logger.warning(
+                                        "[library] %s stopped answering during the "
+                                        "broken-link cleanup — keeping its links",
+                                        matched_mount)
+                                    continue
+                                if gone:
                                     # Re-verify still a symlink to narrow TOCTOU window
                                     if not os.path.islink(fpath):
                                         continue

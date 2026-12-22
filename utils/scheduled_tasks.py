@@ -722,6 +722,13 @@ def verify_symlinks():
     if fast_pair:
         mount_health[fast_pair[1]] = fast_lane.mount_answers(fast_pair[1])
 
+    from utils.library import _mount_has_content, _target_missing, link_target_gone
+
+    def _healthy(mount):
+        if fast_pair and mount == fast_pair[1]:
+            return fast_lane.mount_still_up(fast_pair)
+        return _mount_has_content(mount, flat=(mount == tb_mount_real))
+
     # Phase 1: Identify broken symlinks (don't delete yet)
     to_delete = []
     checked = 0
@@ -772,8 +779,8 @@ def verify_symlinks():
                 # target, so queuing them here would mass-delete valid links.
                 if not mount_health.get(matched_mount, False):
                     continue
-                if not os.path.exists(check_target):
-                    to_delete.append((fpath, target, scan_dir, matched_mount))
+                if _target_missing(check_target):
+                    to_delete.append((fpath, target, scan_dir, matched_mount, check_target))
 
     # Phase 2: Attempt repair, then delete confirmed broken symlinks.
     # Auto-search on deletion is enabled by either the legacy opt-in flag
@@ -788,7 +795,9 @@ def verify_symlinks():
     searched = 0
     deleted = 0
 
-    for fpath, target, scan_dir, matched_mount in to_delete:
+    for fpath, target, scan_dir, matched_mount, check_target in to_delete:
+        if not mount_health.get(matched_mount, False):
+            continue          # its mount dropped during this pass
         # Step 1: Try to re-find the release on the mount it came from.
         release_name, rel_file, old_cat = _extract_release_info(target, debrid_prefixes)
         if release_name and rel_file:
@@ -822,7 +831,16 @@ def verify_symlinks():
                         pass
                     logger.warning(f"[scheduler] Failed to repair symlink {fpath}: {e}")
 
-        # Step 2: Content truly gone — delete
+        # Step 2: Content truly gone — delete.  Asked again here: the mount may
+        # have dropped since phase 1, which makes every target look missing.
+        gone = link_target_gone(check_target, lambda: _healthy(matched_mount))
+        if gone is None:
+            mount_health[matched_mount] = False
+            logger.warning(f"[scheduler] {matched_mount} stopped answering during the "
+                           f"symlink check — keeping its links")
+            continue
+        if not gone:
+            continue
         try:
             os.remove(fpath)
             deleted += 1
