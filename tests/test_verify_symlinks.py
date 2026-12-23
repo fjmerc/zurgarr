@@ -357,6 +357,21 @@ class TestTorBoxFlatMount:
         assert rel_file == 'episode.mkv'
         assert category == ''
 
+    @pytest.mark.parametrize('target, expected', [
+        ('/tb/Pack/Season 3/e.mkv', ('Pack', 'Season 3/e.mkv', '')),
+        ('/rd/shows/Pack/Season 3/e.mkv', ('Pack', 'Season 3/e.mkv', 'shows')),
+        ('/rd/4k/Pack/Season 3/e.mkv', ('Pack', 'Season 3/e.mkv', '4k')),      # custom Zurg folder
+        ('/tb/movies/Sub/f.mkv', ('movies', 'Sub/f.mkv', '')),                 # a torrent named so
+        ('/tb_fast/Pack/Season 3/e.mkv', ('Pack', 'Season 3/e.mkv', '')),
+        ('/tb/Pack/../e.mkv', (None, None, None)),
+    ])
+    def test_extract_release_info_nested_folders(self, target, expected, monkeypatch):
+        from utils.scheduled_tasks import _extract_release_info
+        monkeypatch.setenv('BLACKHOLE_SYMLINK_TARGET_BASE_TORBOX', '/tb')
+        monkeypatch.delenv('BLACKHOLE_SYMLINK_TARGET_BASE_TORBOX_FAST', raising=False)
+        assert _extract_release_info(
+            target, ['/data/', '/rd/', '/tb/', '/tb_fast/', '/data/torbox/']) == expected
+
     def test_extract_release_info_still_accepts_three_part_zurg_path(self):
         """Zurg layout still parses correctly (regression guard)."""
         from utils.scheduled_tasks import _extract_release_info
@@ -490,7 +505,7 @@ class TestSymlinkRepair:
 
         with patch('utils.scheduled_tasks._attempt_arr_research', return_value=True) as mock_search:
             verify_symlinks()
-            mock_search.assert_called_once_with('Gone.Movie.2025')
+            mock_search.assert_called_once_with('Gone.Movie.2025', season=None, owner=None)
 
     def test_auto_search_disabled_when_gap_fill_off_and_legacy_flag_off(self, symlink_env, monkeypatch):
         """Both knobs off = no auto-search (preserves the legacy opt-out)."""
@@ -515,7 +530,7 @@ class TestSymlinkRepair:
 
         with patch('utils.scheduled_tasks._attempt_arr_research', return_value=True) as mock_search:
             result = verify_symlinks()
-            mock_search.assert_called_once_with('Gone.Movie.2025')
+            mock_search.assert_called_once_with('Gone.Movie.2025', season=None, owner=None)
             assert 're-searched 1' in result['message']
 
     def test_auto_search_not_called_when_repaired(self, symlink_env, monkeypatch):

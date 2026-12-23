@@ -159,9 +159,10 @@ def test_the_last_held_ones_stay_held_while_the_debrid_recovers(clock, monkeypat
 @pytest.mark.parametrize('target, folder', [
     ('/tb/Pack/Season 01/e.mkv', '/tb/Pack'), ('/tb/Pack/e.mkv', '/tb/Pack'),
     ('/rd/shows/Pack/Season 01/e.mkv', '/rd/shows/Pack'), ('/rd/movies/Rel/f.mkv', '/rd/movies/Rel'),
-    ('/tb/movies/f.mkv', '/tb/movies'), ('/else/x/f.mkv', '/else/x'),
+    ('/tb/movies/f.mkv', '/tb/movies'), ('/rd/__all__/Rel/f.mkv', '/rd/__all__/Rel'), ('/else/x/f.mkv', '/else/x'),
 ])
-def test_torrents_are_told_apart_by_their_own_folder(target, folder):
+def test_torrents_are_told_apart_by_their_own_folder(target, folder, monkeypatch):
+    monkeypatch.setenv('BLACKHOLE_SYMLINK_TARGET_BASE_TORBOX', '/tb')
     assert scheduled_tasks._torrent_folder(target, ['/rd/', '/tb/']) == folder
 
 
@@ -246,3 +247,127 @@ def test_one_pass_respects_the_others_hold(setup, first, second, clock, monkeypa
     setup[second]()
     setup[second]()
     assert left(setup) == 2
+
+
+@BOTH
+def test_a_lost_pack_is_searched_by_name_and_season(setup, run, monkeypatch):  # noqa: F811
+    monkeypatch.setenv('GAP_FILL_ENABLED', 'true')
+    files = ['Season 3/Show.S03E01.mkv', 'Season 3/e2.mkv', 'S04/Show s04e01.mkv', 'Extras/x.mkv']
+    show = os.path.dirname(os.path.dirname(setup['links'][0]))
+    for link, name in zip(setup['links'], files):
+        os.unlink(link)                     # out of "Season 01": the torrent's file has to say
+        link = os.path.join(show, os.path.basename(link))
+        setup['links'].append(link)
+        os.symlink(f'/mnt/debrid_torbox/Show S01-S04 1080p/{name}', link)
+    asked = set()
+    monkeypatch.setattr(scheduled_tasks, '_attempt_arr_research',
+                        lambda name, season=None, owner=None: asked.add((name, season, owner)))
+    setup[run]()
+    assert left(setup) == 0
+    assert asked == {('Show S01-S04 1080p', s, ('show', 'Show')) for s in (3, 4, None)}
+
+
+@pytest.mark.parametrize('season, wanted', [(3, [31]), (0, [1])])
+def test_search_uses_the_lost_files_season(season, wanted, monkeypatch):
+    searched = []
+
+    class Sonarr:
+        configured = True
+
+        def find_series_in_library(self, title):
+            return {'id': 7} if title == 'Show' else None
+
+        def get_all_series(self):
+            return [{'id': 9, 'path': '/tv/Other (2001)'}, {'id': 7, 'path': '/tv/Show: Two (2020)/'}]
+
+        def get_episodes(self, _id):
+            return [{'id': i, 'seasonNumber': n, 'episodeNumber': 1, 'hasFile': False,
+                     'monitored': True, 'airDateUtc': '2020-01-01T00:00:00Z'}
+                    for i, n in ((1, 0), (11, 1), (31, 3))] + [
+                {'id': 32, 'seasonNumber': 3, 'hasFile': True, 'monitored': True,
+                 'airDateUtc': '2020-01-08T00:00:00Z'},                 # Sonarr still lists a file
+                {'id': 33, 'seasonNumber': 3, 'hasFile': False, 'monitored': False,
+                 'airDateUtc': '2020-01-15T00:00:00Z'},
+                {'id': 34, 'seasonNumber': 3, 'hasFile': False, 'monitored': True,
+                 'airDateUtc': '2999-01-01T00:00:00Z'},                 # not out yet
+                {'id': 35, 'seasonNumber': 3, 'hasFile': False, 'monitored': True}]
+
+        def search_episodes(self, ids, **_k):
+            searched.extend(ids)
+    monkeypatch.setattr('utils.arr_client.SonarrClient', Sonarr)
+    monkeypatch.setattr(scheduled_tasks, '_retrigger_history', {})
+    assert scheduled_tasks._attempt_arr_research('Show S01-S04 1080p', season=season)
+    assert searched == wanted + ([33, 34, 35] if season else [])     # as before, without a folder
+    # by the library folder: the release name needn't say anything usable
+    monkeypatch.setattr(scheduled_tasks, '_retrigger_history', {})
+    del searched[:]
+    assert scheduled_tasks._attempt_arr_research('www.Site.org - Shw S01E01', season=season,
+                                                 owner=('show', 'Show: Two (2020)'))
+    assert searched == wanted
+    # no season known: left to the library scan's gap-fill — not every season
+    # searched, nor the one a pack's name starts with
+    for name in ('x', 'Show Season 1-3 1080p'):
+        monkeypatch.setattr(scheduled_tasks, '_retrigger_history', {})
+        del searched[:]
+        assert not scheduled_tasks._attempt_arr_research(name, owner=('show', 'Show: Two (2020)'))
+        assert searched == []
+    # folder not in Sonarr: back to the name, which the season range is taken out of
+    monkeypatch.setattr(scheduled_tasks, '_retrigger_history', {})
+    del searched[:]
+    assert scheduled_tasks._attempt_arr_research('Show S01-S04 1080p', season=season,
+                                                 owner=('show', 'Nope'))
+    assert searched == wanted
+
+
+def test_a_movie_is_searched_by_its_library_folder(monkeypatch):
+    searched, state = [], {}
+
+    class Radarr:
+        configured = True
+
+        def get_all_movies(self):
+            return [{'id': 4, 'title': 'Film', 'path': '/movies/Film (1999)', **state}]
+
+        def find_movie_in_library(self, title):
+            return None
+
+        def search_movie(self, movie_id, **_k):
+            searched.append(movie_id)
+    monkeypatch.setattr('utils.arr_client.RadarrClient', Radarr)
+
+    def search(**kw):
+        monkeypatch.setattr(scheduled_tasks, '_retrigger_history', {})
+        del searched[:]
+        return scheduled_tasks._attempt_arr_research('www.Site.org - Film.1999.1080p', **kw), searched
+    state = {'monitored': True, 'hasFile': True}
+    assert search() == (False, [])
+    assert search(owner=('movie', 'Film (1999)')) == (True, [4])
+    state = {'monitored': False, 'hasFile': True}      # unmonitored by the user
+    assert search(owner=('movie', 'Film (1999)')) == (False, [])
+    state = {'monitored': False, 'hasFile': False}     # by Radarr, when the file went
+    assert search(owner=('movie', 'Film (1999)')) == (True, [4])
+
+
+def test_library_owner():
+    own = scheduled_tasks.library_owner
+    assert own('/tv/Show (2020)/Season 01/e.mkv', '/tv', '/movies/') == ('show', 'Show (2020)')
+    assert own('/movies/Film (1999)/f.mkv', '/tv', '/movies/') == ('movie', 'Film (1999)')
+    assert own('/completed/Rel/f.mkv', '/tv', '') is None
+
+
+@pytest.mark.parametrize('link, rel_file, season', [
+    ('/tv/Show (2020)/Season 03/x.mkv', 'Show Season 1-3/Season 1/e.mkv', 3),   # the library first
+    ('/tv/Show (2020)/Show (2020) - S02E05 - T.mkv', 'Season 4/e.mkv', 2),
+    ('/tv/Show (2020)/Specials/x.mkv', 'e.mkv', 0),
+    ('/tv/Show (2020)/Season 00/x.mkv', 'e.mkv', 0),
+    ('/tv/Show (2020)/x.mkv', 'Season 4/e.mkv', 4),
+    ('/tv/Show (2020)/x.mkv', 'Show 3x05.mkv', 3),
+    ('/tv/Show (2020)/x.mkv', 'Show.S01E02.1920x1080.x264.mkv', 1),
+    ('/tv/Show (2020)/x.mkv', 'Show.1920x1080.x264.mkv', None),
+    ('/tv/Show (2020)/x.mkv', 'Extras/x.mkv', None),
+    ('/tv/Season 5 (2020)/x.mkv', 'e.mkv', None),                               # a show named so
+])
+def test_lost_season(link, rel_file, season):
+    owner = scheduled_tasks.library_owner(link, '/tv', '')
+    assert scheduled_tasks.lost_season(link, owner, rel_file) == season
+    assert scheduled_tasks.lost_season('/completed/Rel/x.mkv', None, 'Season 4/e.mkv') == 4

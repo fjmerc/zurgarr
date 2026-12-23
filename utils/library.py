@@ -8943,7 +8943,7 @@ class LibraryScanner:
                                            removable_links, report_mass_removal)
         removed = 0
         broken = []     # (link, target, mount, target on the mount)
-        # Unique release names of deleted symlinks; fed to _attempt_arr_research
+        # Unique (release name, season, library folder) of deleted symlinks; fed to _attempt_arr_research
         # below so Sonarr/Radarr can re-search disappeared content.  Mirrors the
         # phase-3 step in scheduled_tasks.verify_symlinks — without this, the
         # library cleanup silently deletes broken symlinks and the arrs only
@@ -8953,7 +8953,8 @@ class LibraryScanner:
         # loud instead of N times into a debug log.  Symmetric with the
         # post-loop _attempt_arr_research import below.
         try:
-            from utils.scheduled_tasks import _extract_release_info
+            from utils.scheduled_tasks import (_extract_release_info, library_owner,
+                                               lost_season)
         except ImportError as exc:
             logger.warning(
                 "[library] Could not import _extract_release_info — broken-symlink "
@@ -9046,7 +9047,7 @@ class LibraryScanner:
             # the arr won't be told until verify_symlinks runs (≤6 h).
             if _extract_release_info is not None:
                 try:
-                    release_name, _, _ = _extract_release_info(target, debrid_prefixes_only)
+                    release_name, rel_file, _ = _extract_release_info(target, debrid_prefixes_only)
                 except Exception as exc:
                     logger.warning(
                         "[library] Could not parse release name from %s — "
@@ -9055,7 +9056,9 @@ class LibraryScanner:
                     )
                     release_name = None
                 if release_name:
-                    affected_releases.add(release_name)
+                    owner = library_owner(fpath, self._local_tv_path, self._local_movies_path)
+                    affected_releases.add(
+                        (release_name, lost_season(fpath, owner, rel_file), owner))
 
         if not removed:
             return
@@ -9073,9 +9076,9 @@ class LibraryScanner:
             except ImportError:
                 _attempt_arr_research = None
             if _attempt_arr_research:
-                for release_name in affected_releases:
+                for release_name, season, owner in affected_releases:
                     try:
-                        if _attempt_arr_research(release_name):
+                        if _attempt_arr_research(release_name, season=season, owner=owner):
                             searched += 1
                     except Exception as exc:
                         logger.warning(

@@ -433,6 +433,17 @@ def _cleanup_empty_parents(deleted_path, stop_at):
             break
 
 
+def _flat_link_bases():
+    """The link bases whose mounts have no category folders: TorBox's."""
+    from utils.debrid_routing import TORBOX, TORBOX_FAST, symlink_target_base_for_debrid
+    bases = set()
+    for debrid in (TORBOX, TORBOX_FAST):
+        base = (symlink_target_base_for_debrid(debrid) or '').strip()
+        if base:
+            bases |= {os.path.normpath(base), os.path.realpath(base)}
+    return bases
+
+
 def _extract_release_info(target, debrid_prefixes):
     """Extract release name, relative file path, and category from a symlink target.
 
@@ -442,12 +453,16 @@ def _extract_release_info(target, debrid_prefixes):
     - TorBox flat: ``<base>/<release>/<rel_file>`` →
       returns ``('<release>', '<rel_file>', '')`` (empty category).
 
+    A target under TorBox's link base is flat whatever its depth: a pack can
+    have folders of its own (``<release>/Season 03/<file>``).
+
     Returns ``(None, None, None)`` if the target can't be parsed.
     """
     remainder = None
     for prefix in debrid_prefixes:
         if target.startswith(prefix):
             remainder = target[len(prefix):]
+            flat = prefix.rstrip('/') in _flat_link_bases()
             break
     if not remainder:
         return None, None, None
@@ -460,13 +475,42 @@ def _extract_release_info(target, debrid_prefixes):
     if any(seg in ('..', '') for seg in parts):
         return None, None, None
 
-    if len(parts) >= 3:
+    if len(parts) >= 3 and not flat:
         # Zurg layout: <category>/<release>/<rel_file>
         return parts[1], '/'.join(parts[2:]), parts[0]
-    if len(parts) == 2:
+    if len(parts) >= 2:
         # TorBox flat layout: <release>/<rel_file>
-        return parts[0], parts[1], ''
+        return parts[0], '/'.join(parts[1:]), ''
     return None, None, None
+
+
+_SEASON_IN_FILE_RE = re.compile(
+    r'(?<![a-z0-9])s(\d{1,2})[ ._-]?e\d|(?<!\d)(\d{1,2})x\d{2,3}(?!\d)', re.IGNORECASE)
+_SEASON_RANGE_RE = re.compile(r'\s+(?:s|seasons?\s*)\d{1,2}\b.*$', re.IGNORECASE)
+_SEASON_FOLDER_RE = re.compile(r'(?:season[ ._-]*|s)(\d{1,3})|(specials)', re.IGNORECASE)
+
+
+def _season_of(path):
+    """The season a file belongs to, from the folders it is in or else its
+    name (``S03E01``, ``3x01``); None when neither says.  Specials are 0."""
+    *folders, name = path.split('/')
+    for folder in reversed(folders):
+        m = _SEASON_FOLDER_RE.fullmatch(folder)
+        if m:
+            return int(m.group(1) or 0)
+    m = _SEASON_IN_FILE_RE.search(name)
+    return int(m.group(1) or m.group(2)) if m else None
+
+
+def lost_season(link, owner, rel_file):
+    """The season of a lost link: what the library says (its season folder
+    or own name) before what the torrent's file says."""
+    season = None
+    if owner:
+        season = _season_of(link.split('/' + owner[1] + '/', 1)[-1])
+    if season is None and rel_file:
+        season = _season_of(rel_file)
+    return season
 
 
 def _find_release_on_mount(release_name, rclone_mount):
@@ -495,7 +539,24 @@ def _find_release_on_mount(release_name, rclone_mount):
     return None, None
 
 
-def _attempt_arr_research(release_name, force_episodes=False):
+def library_owner(link, tv_root, movies_root):
+    """``('show' | 'movie', folder)`` for a link in the local library — the
+    title folder it sits in — else None."""
+    for kind, root in (('show', tv_root), ('movie', movies_root)):
+        if root and link.startswith(root.rstrip('/') + '/'):
+            return kind, link[len(root.rstrip('/')) + 1:].split('/')[0]
+    return None
+
+
+def _in_folder(items, folder):
+    """The arr item whose own folder is named *folder*, or None."""
+    for item in items or ():
+        if os.path.basename((item.get('path') or '').rstrip('/\\')) == folder:
+            return item
+    return None
+
+
+def _attempt_arr_research(release_name, force_episodes=False, season=None, owner=None):
     """Trigger Sonarr/Radarr search for a lost release.
 
     Uses ``parse_release_name`` to identify the content, then looks it up in
@@ -513,17 +574,44 @@ def _attempt_arr_research(release_name, force_episodes=False):
     200-ep anime season doesn't fan out to 200 search jobs; multi-ep
     and season-pack releases fall through to the season-wide scope.
 
+    ``owner``: the lost link's ``library_owner``.  The title folder names the
+    show or movie exactly; a release name often doesn't ("www.Site.org - Show
+    S01E01", "Greys Anatomy", "Star Wars Andor") and the title lookup is
+    exact.
+
+    With an ``owner`` the lookup now succeeds far more often, so that search
+    is kept narrow: only the lost file's season (none known: no search — the
+    library scan's gap-fill covers the show), and no unaired or unmonitored
+    episodes.  An unmonitored movie is searched only once Radarr no longer
+    lists its file: Radarr can unmonitor a movie itself when the file goes
+    (autoUnmonitorPreviouslyDownloadedMovies), so that one was just lost,
+    while one that still has its file record was unmonitored by the user.
+
+    ``season``: the lost file's season (``lost_season``).  Beats what the
+    release name says: packs named ``S01-S04`` or ``Season 1-3`` read as a
+    movie or as season 1.  With an ``owner`` the name's season is never used.
+
     On API failure the cooldown reservation is rolled back so the next
     sweep can retry instead of being silently muzzled for 2 h.
 
     Returns True if a search was actually triggered.
     """
     from utils.blackhole import parse_release_name
-    from utils.arr_client import SonarrClient, RadarrClient
+    from utils.arr_client import SonarrClient, RadarrClient, _airs_later
 
-    name, season, is_tv = parse_release_name(release_name)
-    if not name:
+    name, named_season, is_tv = parse_release_name(release_name)
+    if owner:
+        is_tv = owner[0] == 'show'
+    elif not name:
         return False
+    if season is None:
+        if not owner:
+            season = named_season
+    else:
+        if not owner:
+            is_tv = True
+        # "Show S01-S04" comes back as "Show S01 S04"
+        name = _SEASON_RANGE_RE.sub('', name or '') or name
 
     _prune_retrigger_history()
     now_epoch = time.time()
@@ -532,11 +620,17 @@ def _attempt_arr_research(release_name, force_episodes=False):
         client = SonarrClient()
         if not client.configured:
             return False
-        series = client.find_series_in_library(title=name)
+        series = _in_folder(client.get_all_series(), owner[1]) if owner else None
+        if series:
+            name = series.get('title') or name
+        elif name:
+            series = client.find_series_in_library(title=name)
         if not series:
             logger.debug(f"[scheduler] Repair: series '{name}' not found in Sonarr")
             return False
 
+        if owner and season is None:
+            return False
         episodes = client.get_episodes(series['id'])
         if not episodes:
             return False
@@ -555,6 +649,8 @@ def _attempt_arr_research(release_name, force_episodes=False):
                 if target_episode is not None and ep.get('episodeNumber') != target_episode:
                     continue
                 if not force_episodes and ep.get('hasFile'):
+                    continue
+                if owner and (not ep.get('monitored') or _airs_later(ep)):
                     continue
                 ep_id = ep.get('id')
                 if not ep_id:
@@ -588,9 +684,15 @@ def _attempt_arr_research(release_name, force_episodes=False):
         client = RadarrClient()
         if not client.configured:
             return False
-        movie = client.find_movie_in_library(title=name)
+        movie = _in_folder(client.get_all_movies(), owner[1]) if owner else None
+        if movie:
+            name = movie.get('title') or name
+        elif name:
+            movie = client.find_movie_in_library(title=name)
         if not movie:
             logger.debug(f"[scheduler] Repair: movie '{name}' not found in Radarr")
+            return False
+        if owner and not movie.get('monitored') and movie.get('hasFile'):
             return False
 
         item_key = ('radarr', movie['id'])
@@ -656,15 +758,9 @@ def _removal_limit():
 
 
 def _torrent_folder(target, prefixes):
-    """The torrent's own folder in a link target.  _extract_release_info goes
-    by depth, so it answers "Season 01" for TorBox's ``Pack/Season 01/e.mkv``."""
-    from utils.blackhole import MOUNT_CATEGORIES
-    for prefix in sorted(prefixes, key=len, reverse=True):
-        if target.startswith(prefix):
-            parts = target[len(prefix):].split('/')
-            depth = 2 if len(parts) > 2 and parts[0] in (*MOUNT_CATEGORIES, '__all__') else 1
-            return prefix + '/'.join(parts[:depth])
-    return os.path.dirname(target)
+    """The torrent's own folder in a link target."""
+    release, rel_file, _cat = _extract_release_info(target, prefixes)
+    return target[:-len(rel_file) - 1] if release else os.path.dirname(target)
 
 
 def removable_links(source, links, prefixes, checked):
@@ -991,7 +1087,7 @@ def verify_symlinks():
                     except OSError:
                         pass
                     logger.warning(f"[scheduler] Failed to repair symlink {fpath}: {e}")
-        unrepaired.append(item + (release_name,))
+        unrepaired.append(item + (release_name, rel_file))
 
     unrepaired = drop_unanswering('scheduler', unrepaired, lambda i: i[3], _healthy,
                                   mount_health)
@@ -1000,7 +1096,7 @@ def verify_symlinks():
     removable = removable_links('scheduler', unrepaired, debrid_prefixes, checked_prefixes)
     held, unrepaired = len(unrepaired) - len(removable), removable
 
-    for fpath, target, scan_dir, matched_mount, check_target, release_name in unrepaired:
+    for fpath, target, scan_dir, matched_mount, check_target, release_name, rel_file in unrepaired:
         if not mount_health.get(matched_mount, False):
             continue          # its mount dropped during this pass
         # Step 2: Content truly gone — delete.  Asked again here: the mount may
@@ -1029,7 +1125,9 @@ def verify_symlinks():
         # Step 3: Optionally trigger arr re-search
         if auto_search and release_name:
             try:
-                if _attempt_arr_research(release_name):
+                owner = library_owner(fpath, local_tv, local_movies)
+                if _attempt_arr_research(release_name, owner=owner,
+                                         season=lost_season(fpath, owner, rel_file)):
                     searched += 1
             except Exception as e:
                 logger.warning(f"[scheduler] Repair re-search failed for '{release_name}': {e}")
