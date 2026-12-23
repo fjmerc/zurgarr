@@ -568,30 +568,60 @@ class TestProbeFile:
 
     @patch('utils.debrid_client.requests.post')
     @patch('utils.debrid_client.requests.get')
-    def test_picks_smallest_media_file_when_link_not_provided(self, mock_get, mock_post, rd):
-        """No sample_file_link → fetch /torrents/info, pick smallest media
-        file, probe that link. Non-media files (.nfo, .srt) and unselected
+    def test_picks_largest_media_file_when_link_not_provided(self, mock_get, mock_post, rd):
+        """No sample_file_link → fetch /torrents/info, pick largest media
+        file, probe that link. Non-media files (.zip, .srt) and unselected
         files are excluded."""
         mock_get.return_value = _mock_response(json_data=self._info_response(
             files=[
                 {'id': 1, 'path': '/big.mkv',    'bytes': 5_000_000_000, 'selected': 1},
                 {'id': 2, 'path': '/small.mkv',  'bytes': 1_000_000_000, 'selected': 1},
                 {'id': 3, 'path': '/medium.mkv', 'bytes': 3_000_000_000, 'selected': 1},
-                {'id': 4, 'path': '/sample.nfo', 'bytes': 1_000,         'selected': 1},
-                {'id': 5, 'path': '/extras.mkv', 'bytes': 100_000,       'selected': 0},  # unselected
+                {'id': 4, 'path': '/bundle.zip', 'bytes': 8_000_000_000, 'selected': 1},
+                {'id': 5, 'path': '/huge.mkv',   'bytes': 9_000_000_000, 'selected': 0},  # unselected
             ],
             links=[
                 'https://real-debrid.com/d/BIG',
                 'https://real-debrid.com/d/SMALL',
                 'https://real-debrid.com/d/MEDIUM',
-                'https://real-debrid.com/d/NFO',
+                'https://real-debrid.com/d/ZIP',
             ],
         ))
         mock_post.return_value = _mock_response(status_code=200)
         result = rd.probe_file('ABC123')
         assert result == {'status': 'healthy'}
-        # Smallest MEDIA file is /small.mkv at 1GB (not /sample.nfo, not /extras.mkv).
-        assert mock_post.call_args[1]['data']['link'] == 'https://real-debrid.com/d/SMALL'
+        assert mock_post.call_args[1]['data']['link'] == 'https://real-debrid.com/d/BIG'
+
+    @pytest.mark.parametrize('dead_status, dead_body', [
+        (503, {'error': 'hoster_unavailable', 'error_code': 19}),
+        (451, {'error': 'infringing_file', 'error_code': 35}),
+    ])
+    @pytest.mark.parametrize('dead, expected', [
+        ('EXTRA', 'healthy'),
+        ('FILM', None),
+    ])
+    @patch('utils.debrid_client.requests.post')
+    @patch('utils.debrid_client.requests.get')
+    def test_verdict_follows_the_film_not_its_extras(
+            self, mock_get, mock_post, rd, dead, expected, dead_status, dead_body):
+        """Dead extras beside a playable film are healthy (a 451 on one used
+        to delete the film's torrent); a dead film is still caught."""
+        mock_get.return_value = _mock_response(json_data=self._info_response(
+            files=[
+                {'id': 1, 'path': '/Extras/Making of.mkv', 'bytes': 90_000_000,    'selected': 1},
+                {'id': 2, 'path': '/Film.2016.mkv',        'bytes': 6_600_000_000, 'selected': 1},
+            ],
+            links=['https://real-debrid.com/d/EXTRA', 'https://real-debrid.com/d/FILM'],
+        ))
+
+        def answer(*_args, data, **_kwargs):
+            if data['link'].endswith(dead):
+                return _mock_response(status_code=dead_status, json_data=dead_body)
+            return _mock_response(status_code=200)
+        mock_post.side_effect = answer
+        if expected is None:
+            expected = 'blocked' if dead_status == 451 else 'unknown'
+        assert rd.probe_file('ABC123')['status'] == expected
 
     @patch('utils.debrid_client.requests.get')
     def test_no_media_files_in_torrent_is_unknown(self, mock_get, rd):

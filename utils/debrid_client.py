@@ -431,7 +431,7 @@ class RealDebridClient(DebridClientBase):
             torrent_id: RD torrent ID. Validated against ``_SAFE_ID``.
             sample_file_link: Optional pre-fetched RD restricted link.
                 When ``None``, ``/torrents/info/{id}`` is called and the
-                smallest selected media file's link is used.
+                largest selected media file's link is used.
 
         Returns a dict:
             ``{'status': 'healthy'}`` — 200 from ``/unrestrict/link``.
@@ -448,7 +448,7 @@ class RealDebridClient(DebridClientBase):
             return {'status': 'unknown', 'error': 'invalid_torrent_id'}
 
         if not sample_file_link:
-            sample_file_link = self._pick_smallest_media_link(torrent_id)
+            sample_file_link = self._pick_main_media_link(torrent_id)
             if not sample_file_link:
                 return {'status': 'unknown', 'error': 'no_media_files'}
 
@@ -508,16 +508,17 @@ class RealDebridClient(DebridClientBase):
 
         return {'status': 'unknown', 'error': f'http_{resp.status_code}'}
 
-    def _pick_smallest_media_link(self, torrent_id):
-        """Return the restricted link for the smallest selected media file
+    def _pick_main_media_link(self, torrent_id):
+        """Return the restricted link for the largest selected media file
         in ``torrent_id``, or ``None`` on any failure / no media file.
 
         ``/torrents/info`` returns ``files`` (all files in the torrent,
         with ``selected: 1`` for included ones) and ``links`` (restricted
-        URLs parallel to the selected subset). We pick the smallest media
-        file to minimise probe traffic — a release that fails the filter
-        almost always fails on every file, so one sample is sufficient
-        signal.
+        URLs parallel to the selected subset). We pick the largest media
+        file because a verdict here can delete the whole torrent, so it must
+        come from the file the library plays. RD can lose a film's extras or
+        sample clip while the film itself still plays. The probe only asks
+        for a link, so file size costs nothing.
         """
         info = self.torrent_info(torrent_id)
         if not isinstance(info, dict):
@@ -550,7 +551,7 @@ class RealDebridClient(DebridClientBase):
         if not media:
             return None
 
-        return min(media, key=lambda pair: pair[0]['bytes'])[1]
+        return max(media, key=lambda pair: pair[0]['bytes'])[1]
 
 
 class AllDebridClient(DebridClientBase):
