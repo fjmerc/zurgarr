@@ -676,7 +676,7 @@ Virtually none. Symlinks are a few bytes each. The actual media files live on th
 
 ### What happens when a debrid torrent expires or is deleted?
 
-The symlinks become broken (dangling) and are removed automatically: in the blackhole's completed folder every 5 minutes, and in the local library by the hourly library scan and the symlink verify task (every 6 hours by default, `SYMLINK_VERIFY_INTERVAL`). Sonarr/Radarr will see the episode as "missing" and can re-grab it.
+The symlinks become broken (dangling) and are removed automatically: in the blackhole's completed folder every 5 minutes, and in the local library by the hourly library scan and the symlink verify task (every 6 hours by default, `SYMLINK_VERIFY_INTERVAL`). Sonarr/Radarr will see the episode as "missing" and can re-grab it. When links from more than `SYMLINK_REMOVAL_LIMIT` torrents (default 20) break at once, the library's links are kept for about a day and you get an alert; those still broken after that are removed.
 
 ### Can I use this alongside qBittorrent/NZBGet?
 

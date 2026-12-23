@@ -175,6 +175,7 @@ See the [Blackhole Symlink Guide](BLACKHOLE_SYMLINK_GUIDE.md) for full setup.
 | `BLACKHOLE_MOUNT_POLL_INTERVAL` | Seconds between mount checks | `10` |
 | `BLACKHOLE_SYMLINK_MAX_AGE` | Hours before old symlinks are cleaned up | `72` |
 | `SYMLINK_REPAIR_AUTO_SEARCH` | Trigger arr re-search when a broken symlink can't be repaired from mount | `false` |
+| `SYMLINK_REMOVAL_LIMIT` | When library links from more torrents than this look broken in one pass, they are kept and a `health_error` notification is sent — that many at once usually means the debrid is having trouble. Those still broken after 24 hours (and at least 3 passes) are removed; a restart starts that wait again. An expired season pack counts as one torrent. `0` = no limit | `20` |
 
 ### Local-library dedup (skip content you already have)
 

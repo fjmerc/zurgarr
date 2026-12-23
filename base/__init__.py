@@ -81,7 +81,7 @@ __all__ = [
     # Blocklist
     'BLOCKLIST_AUTO_ADD', 'BLOCKLIST_EXPIRY_DAYS',
     # Symlink repair
-    'SYMLINK_REPAIR_AUTO_SEARCH',
+    'SYMLINK_REPAIR_AUTO_SEARCH', 'SYMLINK_REMOVAL_LIMIT',
     # Debrid health reconciler (plan 38)
     'DEBRID_HEALTH_ENABLED', 'DEBRID_HEALTH_AUTO_REMEDIATE',
     'DEBRID_HEALTH_CROSS_RESCUE',
@@ -344,6 +344,7 @@ class Config:
         self.BLOCKLIST_EXPIRY_DAYS = os.getenv('BLOCKLIST_EXPIRY_DAYS', '0')
         # Symlink repair
         self.SYMLINK_REPAIR_AUTO_SEARCH = os.getenv('SYMLINK_REPAIR_AUTO_SEARCH', 'false')
+        self.SYMLINK_REMOVAL_LIMIT = os.getenv('SYMLINK_REMOVAL_LIMIT') or '20'
         # Debrid health reconciler (plan 38) — detects RD's May 2026 keyword
         # filter blocks on the existing torrent set. Default ON for detection;
         # remediation (delete + arr re-search) gates separately via
@@ -556,6 +557,7 @@ NOTIFICATION_DIGEST_TIME = config.NOTIFICATION_DIGEST_TIME
 BLOCKLIST_AUTO_ADD = config.BLOCKLIST_AUTO_ADD
 BLOCKLIST_EXPIRY_DAYS = config.BLOCKLIST_EXPIRY_DAYS
 SYMLINK_REPAIR_AUTO_SEARCH = config.SYMLINK_REPAIR_AUTO_SEARCH
+SYMLINK_REMOVAL_LIMIT = config.SYMLINK_REMOVAL_LIMIT
 DEBRID_HEALTH_ENABLED = config.DEBRID_HEALTH_ENABLED
 DEBRID_HEALTH_AUTO_REMEDIATE = config.DEBRID_HEALTH_AUTO_REMEDIATE
 DEBRID_HEALTH_CROSS_RESCUE = config.DEBRID_HEALTH_CROSS_RESCUE

@@ -1527,6 +1527,14 @@ def _target_missing(path):
     return False
 
 
+def _absolute_target(link):
+    """Where *link* points, relative targets made absolute."""
+    target = os.readlink(link)
+    if os.path.isabs(target):
+        return target
+    return os.path.normpath(os.path.join(os.path.dirname(link), target))
+
+
 def link_target_gone(check_path, mount_answers_now):
     """Whether a link's target may be treated as gone, asked right before the
     link is deleted.
@@ -8931,8 +8939,10 @@ class LibraryScanner:
                          "skipping broken symlink cleanup")
             return
 
-        from utils.scheduled_tasks import MASS_REMOVAL_ALERT, report_mass_removal
+        from utils.scheduled_tasks import (MASS_REMOVAL_ALERT, drop_unanswering,
+                                           removable_links, report_mass_removal)
         removed = 0
+        broken = []     # (link, target, mount, target on the mount)
         # Unique release names of deleted symlinks; fed to _attempt_arr_research
         # below so Sonarr/Radarr can re-search disappeared content.  Mirrors the
         # phase-3 step in scheduled_tasks.verify_symlinks — without this, the
@@ -8965,12 +8975,7 @@ class LibraryScanner:
                                 fpath = os.path.join(root, fname)
                                 if not os.path.islink(fpath):
                                     continue
-                                target = os.readlink(fpath)
-                                # Resolve relative symlinks to absolute
-                                if not os.path.isabs(target):
-                                    target = os.path.normpath(
-                                        os.path.join(os.path.dirname(fpath), target)
-                                    )
+                                target = _absolute_target(fpath)
                                 # Match the symlink target to one of the configured
                                 # debrid (prefix, mount) pairs so RD and TB symlinks
                                 # both get cleanup against the right mount.
@@ -9000,55 +9005,57 @@ class LibraryScanner:
                                 # symlinks (the TB-throttle symlink-thrash bug).
                                 if not mount_health.get(matched_mount, False):
                                     continue
-                                gone = link_target_gone(
-                                    check_path, lambda: _healthy(matched_mount))
-                                if gone is None:
-                                    # The mount dropped during this pass: keep
-                                    # the rest of its links.
-                                    mount_health[matched_mount] = False
-                                    logger.warning(
-                                        "[library] %s stopped answering during the "
-                                        "broken-link cleanup — keeping its links",
-                                        matched_mount)
-                                    continue
-                                if gone:
-                                    # Re-verify still a symlink to narrow TOCTOU window
-                                    if not os.path.islink(fpath):
-                                        continue
-                                    try:
-                                        os.unlink(fpath)
-                                        removed += 1
-                                        if removed == MASS_REMOVAL_ALERT:
-                                            report_mass_removal('library', 'library_symlink_cleanup')
-                                        # INFO, like verify_symlinks: a removal
-                                        # must be traceable afterwards
-                                        logger.info(
-                                            "[library] Removed broken debrid symlink: %s -> %s",
-                                            fpath, target,
-                                        )
-                                    except OSError as e:
-                                        logger.debug("[library] Failed to remove broken symlink %s: %s", fpath, e)
-                                        continue
-                                    # Record for re-search after the loop.  WARNING (not
-                                    # debug) because a parse failure here loses the
-                                    # reconcile signal — the symlink is gone but the arr
-                                    # won't be told until verify_symlinks runs (≤6 h).
-                                    if _extract_release_info is not None:
-                                        try:
-                                            release_name, _, _ = _extract_release_info(
-                                                target, debrid_prefixes_only
-                                            )
-                                        except Exception as exc:
-                                            logger.warning(
-                                                "[library] Could not parse release name from %s — "
-                                                "arr re-search will be deferred to verify_symlinks: %s",
-                                                target, exc,
-                                            )
-                                            release_name = None
-                                        if release_name:
-                                            affected_releases.add(release_name)
+                                if _target_missing(check_path):
+                                    broken.append((fpath, target, matched_mount, check_path))
             except (PermissionError, OSError) as e:
                 logger.debug("[library] Cannot scan %s for broken symlinks: %s", lib_path, e)
+
+        broken = drop_unanswering('library', broken, lambda b: b[2], _healthy, mount_health)
+        broken = removable_links('library', broken, debrid_prefixes_only,
+                                 [p for p, m in debrid_pair_list if mount_health.get(m)])
+
+        for fpath, target, matched_mount, check_path in broken:
+            if not mount_health.get(matched_mount, False):
+                continue
+            # Asked again right before each removal: the mount can drop at any
+            # point, which makes every target look missing.
+            gone = link_target_gone(check_path, lambda: _healthy(matched_mount))
+            if gone is None:
+                # The mount dropped during this pass: keep the rest of its links.
+                mount_health[matched_mount] = False
+                logger.warning(
+                    "[library] %s stopped answering during the broken-link "
+                    "cleanup — keeping its links", matched_mount)
+                continue
+            # It may have been replaced or repointed since the walk.
+            try:
+                if (not gone or not os.path.islink(fpath)
+                        or _absolute_target(fpath) != target):
+                    continue
+                os.unlink(fpath)
+            except OSError as e:
+                logger.debug("[library] Failed to remove broken symlink %s: %s", fpath, e)
+                continue
+            removed += 1
+            # INFO, like verify_symlinks: a removal must be traceable afterwards
+            logger.info("[library] Removed broken debrid symlink: %s -> %s", fpath, target)
+            if removed == MASS_REMOVAL_ALERT:
+                report_mass_removal('library', 'library_symlink_cleanup')
+            # Record for re-search below.  WARNING (not debug) because a parse
+            # failure here loses the reconcile signal — the symlink is gone but
+            # the arr won't be told until verify_symlinks runs (≤6 h).
+            if _extract_release_info is not None:
+                try:
+                    release_name, _, _ = _extract_release_info(target, debrid_prefixes_only)
+                except Exception as exc:
+                    logger.warning(
+                        "[library] Could not parse release name from %s — "
+                        "arr re-search will be deferred to verify_symlinks: %s",
+                        target, exc,
+                    )
+                    release_name = None
+                if release_name:
+                    affected_releases.add(release_name)
 
         if not removed:
             return

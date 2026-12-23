@@ -205,7 +205,8 @@ def test_mass_removal_is_announced_even_if_the_pass_is_cut_off(monkeypatch, tmp_
     for n in range(25):
         (tv / f'e{n}.mkv').symlink_to(f'/mnt/debrid/Rel{n}/e{n}.mkv')
     for k, v in {'BLACKHOLE_SYMLINK_ENABLED': 'true', 'BLACKHOLE_RCLONE_MOUNT': str(tb),
-                 'BLACKHOLE_SYMLINK_TARGET_BASE': '/mnt/debrid', 'GAP_FILL_ENABLED': 'false'}.items():
+                 'BLACKHOLE_SYMLINK_TARGET_BASE': '/mnt/debrid', 'GAP_FILL_ENABLED': 'false',
+                 'SYMLINK_REMOVAL_LIMIT': '0'}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr('utils.fast_lane.mount_pair', lambda: None)
     monkeypatch.setattr('utils.library._mount_has_content', lambda *a, **k: True)

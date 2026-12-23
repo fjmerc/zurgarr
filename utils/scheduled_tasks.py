@@ -638,6 +638,141 @@ def report_mass_removal(source, cause):
         logger.debug(f"[{source}] Mass-removal notification failed: {e}")
 
 
+_DEFAULT_REMOVAL_LIMIT = 20
+_HOLD_SEC = 24 * 3600       # held links still broken after this really are gone...
+_HOLD_PASSES = 3            # ...if this many passes saw them broken
+_held = {}      # source -> {torrent: (seconds broken, last checked or None, passes)}
+_held_announced_at = None
+_held_lock = threading.Lock()
+
+
+def _removal_limit():
+    """Dead torrents one pass may clean up after; 0 = no limit."""
+    raw = (os.environ.get('SYMLINK_REMOVAL_LIMIT') or '').strip()
+    try:
+        return max(0, int(raw)) if raw else _DEFAULT_REMOVAL_LIMIT
+    except ValueError:
+        return _DEFAULT_REMOVAL_LIMIT
+
+
+def _torrent_folder(target, prefixes):
+    """The torrent's own folder in a link target.  _extract_release_info goes
+    by depth, so it answers "Season 01" for TorBox's ``Pack/Season 01/e.mkv``."""
+    from utils.blackhole import MOUNT_CATEGORIES
+    for prefix in sorted(prefixes, key=len, reverse=True):
+        if target.startswith(prefix):
+            parts = target[len(prefix):].split('/')
+            depth = 2 if len(parts) > 2 and parts[0] in (*MOUNT_CATEGORIES, '__all__') else 1
+            return prefix + '/'.join(parts[:depth])
+    return os.path.dirname(target)
+
+
+def removable_links(source, links, prefixes, checked):
+    """The *links* (tuples starting with link path, target) a pass may remove.
+
+    All of them, unless more torrents than SYMLINK_REMOVAL_LIMIT broke
+    recently.  Counted by torrent, not by link: one expired season pack breaks
+    dozens of links and is routine, dozens of torrents gone at once usually
+    means the debrid's listing is wrong — and then the links are fine.
+
+    A held torrent stays held until it is back or its hold runs out
+    (_HOLD_SEC and _HOLD_PASSES), also once few are left: a debrid can
+    recover bit by bit.  A limit whose hold never ran out would lock up:
+    links that really are dead stay over it for good and block every later
+    cleanup.  In memory only, so a restart starts the wait again.
+
+    The library scan and verify_symlinks each keep their own holds (they don't
+    walk the same folders), but neither removes the few a debrid has left
+    broken while the other still holds them: those start their own wait here.
+
+    *checked*: the target prefixes whose mount answered this pass.  A torrent
+    elsewhere wasn't looked at: it keeps its hold, and the time doesn't count.
+    """
+    global _held_announced_at
+    limit = _removal_limit()
+    now = time.monotonic()
+
+    def torrent(link):
+        return _torrent_folder(link[1], prefixes)
+
+    with _held_lock:
+        before = _held.pop(source, {})
+        seen = {}
+        for t in {torrent(link) for link in links}:
+            age, last, passes = before.get(t, (0, None, 0))
+            seen[t] = (age if last is None else age + now - last, now, passes + 1)
+        unchecked = {t: (age, None, passes) for t, (age, _last, passes) in before.items()
+                     if limit and t not in seen and not t.startswith(tuple(checked))}
+        waiting = {t for t, (age, _last, passes) in seen.items()
+                   if age < _HOLD_SEC or passes < _HOLD_PASSES}
+        over = len(waiting) > limit
+        if not limit:
+            waiting = set()
+        elif not over:
+            # new ones are routine again; held ones aren't, whoever holds them
+            waiting &= set(before).union(*_held.values())
+        still = {**unchecked, **{t: seen[t] for t in waiting}}
+        if still:
+            _held[source] = still
+        elif not _held:
+            _held_announced_at = None
+        if not waiting:
+            return links
+        announce = over and (_held_announced_at is None
+                             or now - _held_announced_at >= _HOLD_SEC)
+        if announce:
+            _held_announced_at = now
+    kept = [link for link in links if torrent(link) in waiting]
+    msg = (f'{len(kept)} library links look broken at once, from {len(waiting)} torrents '
+           f'(limit {limit}) — keeping them for now. If the debrid is having trouble they '
+           f'work again by themselves; those still broken after about a day are removed. '
+           f'To remove them sooner, set SYMLINK_REMOVAL_LIMIT to 0.')
+    if over:
+        logger.warning(f"[{source}] {msg}")
+    if announce:
+        for link in kept[:20]:
+            logger.info(f"[{source}] Looks broken, kept: {link[0]} -> {link[1]}")
+        if _history:
+            try:
+                _history.log_event('cleanup', 'Link Removal Held', source=source, detail=msg,
+                                   meta={'cause': 'symlink_removal_held', 'links': len(kept),
+                                         'torrents': len(waiting), 'limit': limit})
+            except Exception as e:
+                logger.debug(f"[{source}] Failed to log held removal: {e}")
+        try:
+            from utils.notifications import notify
+            notify('health_error', 'Library Link Removal Held', msg, level='error')
+        except Exception as e:
+            logger.debug(f"[{source}] Held-removal notification failed: {e}")
+    return [link for link in links if torrent(link) not in waiting]
+
+
+def drop_unanswering(source, broken, mount_of, healthy, mount_health):
+    """*broken* without the links of mounts that no longer answer — those
+    only look broken because their mount dropped during the pass.  Marks
+    those mounts down in *mount_health*."""
+    from utils.processes import is_shutting_down
+    stopping = is_shutting_down()
+    for m, was_up in mount_health.items():
+        if was_up and (stopping or not healthy(m)):
+            mount_health[m] = False
+            logger.warning(f"[{source}] {m} stopped answering during the link check — "
+                           f"keeping its links")
+    return [b for b in broken if mount_health.get(mount_of(b))]
+
+
+def _debrid_link_target(link):
+    """Where *link* points, relative targets resolved; None when it isn't a
+    link (any more)."""
+    try:
+        target = os.readlink(link)
+    except OSError:
+        return None
+    if os.path.isabs(target):
+        return target
+    return os.path.realpath(os.path.join(os.path.dirname(link), target))
+
+
 def verify_symlinks():
     """Walk completed dir and local library for debrid-pointing symlinks, remove broken ones."""
     from utils.env import completed_dir_from_env
@@ -765,13 +900,9 @@ def verify_symlinks():
         for root, dirs, files in os.walk(scan_dir):
             for fname in files:
                 fpath = os.path.join(root, fname)
-                if not os.path.islink(fpath):
+                target = _debrid_link_target(fpath)
+                if target is None:
                     continue
-
-                target = os.readlink(fpath)
-                # Resolve relative symlinks to absolute paths
-                if not os.path.isabs(target):
-                    target = os.path.realpath(os.path.join(os.path.dirname(fpath), target))
                 # Only check symlinks pointing to the debrid mount or symlink target
                 if not any(target.startswith(p) or target.rstrip('/') == p.rstrip('/')
                            for p in debrid_prefixes):
@@ -822,9 +953,9 @@ def verify_symlinks():
     searched = 0
     deleted = 0
 
-    for fpath, target, scan_dir, matched_mount, check_target in to_delete:
-        if not mount_health.get(matched_mount, False):
-            continue          # its mount dropped during this pass
+    unrepaired = []
+    for item in to_delete:
+        fpath, target, scan_dir, matched_mount, check_target = item
         # Step 1: Try to re-find the release on the mount it came from.
         release_name, rel_file, old_cat = _extract_release_info(target, debrid_prefixes)
         if release_name and rel_file:
@@ -844,6 +975,9 @@ def verify_symlinks():
                 try:
                     tmp_link = fpath + '.repair_tmp'
                     os.symlink(new_target, tmp_link)
+                    if _debrid_link_target(fpath) != target:
+                        os.remove(tmp_link)
+                        continue        # replaced since the walk: not ours any more
                     os.rename(tmp_link, fpath)
                     repaired += 1
                     logger.info(
@@ -857,7 +991,18 @@ def verify_symlinks():
                     except OSError:
                         pass
                     logger.warning(f"[scheduler] Failed to repair symlink {fpath}: {e}")
+        unrepaired.append(item + (release_name,))
 
+    unrepaired = drop_unanswering('scheduler', unrepaired, lambda i: i[3], _healthy,
+                                  mount_health)
+    checked_prefixes = [p for p, m in [*target_mount_pairs, (rclone_mount + '/', rclone_mount)]
+                        if mount_health.get(m)]
+    removable = removable_links('scheduler', unrepaired, debrid_prefixes, checked_prefixes)
+    held, unrepaired = len(unrepaired) - len(removable), removable
+
+    for fpath, target, scan_dir, matched_mount, check_target, release_name in unrepaired:
+        if not mount_health.get(matched_mount, False):
+            continue          # its mount dropped during this pass
         # Step 2: Content truly gone — delete.  Asked again here: the mount may
         # have dropped since phase 1, which makes every target look missing.
         gone = link_target_gone(check_target, lambda: _healthy(matched_mount))
@@ -866,7 +1011,8 @@ def verify_symlinks():
             logger.warning(f"[scheduler] {matched_mount} stopped answering during the "
                            f"symlink check — keeping its links")
             continue
-        if not gone:
+        # It may have been replaced (by a real file, even) or repointed since the walk.
+        if not gone or _debrid_link_target(fpath) != target:
             continue
         try:
             os.remove(fpath)
@@ -897,6 +1043,8 @@ def verify_symlinks():
         parts.append(f're-searched {searched}')
     if deleted:
         parts.append(f'removed {deleted}')
+    if held:
+        parts.append(f'kept {held} that look broken (too many at once)')
     msg = ', '.join(parts)
 
     if repaired or searched or deleted:

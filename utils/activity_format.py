@@ -473,6 +473,12 @@ def _fmt_fake_release_rejected(ev, meta):
     return 'Rejected — fake release', 'Rejected — fake release (video far too short)'
 
 
+def _fmt_symlink_removal_held(ev, meta):
+    msg = (f"{meta.get('links', '?')} links look broken at once "
+           f"({meta.get('torrents', '?')} torrents) — kept for now")
+    return msg, msg
+
+
 def _fmt_nothing_linked(ev, meta):
     return 'Nothing could be linked', 'On the mount, but no file in it could be linked'
 
@@ -691,6 +697,7 @@ _CAUSE_FORMATTERS = {
     'disc_rip_rejected': _fmt_disc_rip_rejected,
     'fake_release_rejected': _fmt_fake_release_rejected,
     'nothing_linked': _fmt_nothing_linked,
+    'symlink_removal_held': _fmt_symlink_removal_held,
     'wanted_wrong_content': _fmt_wanted_wrong_content,
     'debrid_add_failed': _fmt_debrid_add_failed,
     'debrid_add_via_search': _fmt_debrid_add_via_search,
@@ -932,6 +939,7 @@ FORMATTER_JS = r"""
     },
     disc_rip_rejected: function(){ return 'Rejected — no usable media files'; },
     fake_release_rejected: function(){ return 'Rejected — fake release'; },
+    symlink_removal_held: function(ev,m){ return (m.links||'?') + ' links look broken at once (' + (m.torrents||'?') + ' torrents) — kept for now'; },
     nothing_linked: function(){ return 'Nothing could be linked'; },
     wanted_wrong_content: function(ev,m){ return 'Rejected — not what was wanted' + (m.reason ? ': ' + m.reason : ''); },
     debrid_add_failed: function(ev,m){ return 'Debrid add failed — ' + (m.error || 'unknown error'); },

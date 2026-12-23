@@ -110,6 +110,7 @@ ENV_SCHEMA = [
             ('BLACKHOLE_MOUNT_POLL_INTERVAL', 'Mount Poll Interval (seconds)', 'number:5-120', False, 'How often to check for content on mount (default: 10)'),
             ('BLACKHOLE_SYMLINK_MAX_AGE', 'Symlink Max Age (hours)', 'number:0-720', False, 'Remove symlink dirs older than this (0=disabled, default: 72)'),
             ('SYMLINK_REPAIR_AUTO_SEARCH', 'Repair Auto-Search', 'boolean', False, 'When broken symlinks can\'t be repaired from mount, trigger arr re-search'),
+            ('SYMLINK_REMOVAL_LIMIT', 'Broken-Link Removal Limit (torrents)', 'number:0-100000', False, 'When library links from more torrents than this look broken in one pass, they are kept and you are alerted: that many at once usually means the debrid is having trouble, not that the files are gone. Those still broken after about a day are removed. An expired season pack counts as one. 0 = no limit (default: 20).'),
             ('BLOCKLIST_AUTO_ADD', 'Auto-Blocklist Failed Torrents', 'boolean', False, 'Automatically blocklist torrents that hit terminal debrid errors (default: true)'),
             ('BLOCKLIST_EXPIRY_DAYS', 'Blocklist Expiry (days)', 'number:0-365', False, 'Auto-expire auto-added blocklist entries after N days (0=never, default: 0). Manual entries are kept forever.'),
             ('BLACKHOLE_DEDUP_ENABLED', 'Enable Local Library Dedup', 'boolean', False, 'Skip torrents that match content already in your local library'),

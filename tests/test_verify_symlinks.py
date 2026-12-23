@@ -164,9 +164,10 @@ class TestVerifySymlinks:
         # Parent dir should be cleaned up too (no media files left)
         assert not os.path.isdir(movie_dir)
 
-    def test_mass_broken_symlinks_deleted_when_mount_healthy(self, symlink_env):
-        """When mount is healthy, all broken symlinks are removed regardless of count."""
+    def test_mass_broken_symlinks_deleted_when_mount_healthy(self, symlink_env, monkeypatch):
+        """Limit off: with a healthy mount, all broken symlinks are removed regardless of count."""
         from utils.scheduled_tasks import verify_symlinks
+        monkeypatch.setenv('SYMLINK_REMOVAL_LIMIT', '0')
         # Create 60 broken symlinks (all pointing to nonexistent mount paths)
         for i in range(60):
             _make_symlink(
