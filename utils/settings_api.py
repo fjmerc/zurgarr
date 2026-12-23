@@ -296,7 +296,7 @@ ENV_SCHEMA = [
         'description': 'Application logging configuration',
         'fields': [
             ('ZURGARR_LOG_LEVEL', 'Zurgarr Log Level', 'select:DEBUG,INFO,WARNING,ERROR,CRITICAL', False, 'Main application log level.'),
-            ('ZURGARR_LOG_COUNT', 'Log File Count', 'string', False, 'Number of rotated log files to keep.'),
+            ('ZURGARR_LOG_COUNT', 'Log File Count', 'string', False, 'Number of rotated log files to keep. Default 14.'),
             ('ZURGARR_LOG_SIZE', 'Max Log Size', 'string', False, 'Max size per log file (e.g., 10M).'),
             ('COLOR_LOG_ENABLED', 'Color Logs', 'boolean', False, 'Enable colored console log output'),
             ('PD_LOGFILE', 'plex_debrid Log File', 'string', False, 'Path for plex_debrid log output'),

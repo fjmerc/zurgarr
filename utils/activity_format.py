@@ -409,7 +409,7 @@ def _fmt_duplicate_skipped(ev, meta):
 
 def _fmt_duplicate_linked(ev, meta):
     prov = meta.get('provider', 'debrid')
-    return f'Already on {prov} — linked for import', f'Already on {prov} — linked for import'
+    return f'Already on {prov} — linking for import', f'Already on {prov} — linking for import'
 
 
 def _fmt_blocklisted_hash(ev, meta):
@@ -467,6 +467,14 @@ def _fmt_import_misfiled(ev, meta):
     msg = (f"Grabbed for {meta.get('grabbed_title') or '?'} but {arr} "
            f"imported it into {meta.get('imported_title') or '?'}")
     return msg, msg
+
+
+def _fmt_fake_release_rejected(ev, meta):
+    return 'Rejected — fake release', 'Rejected — fake release (video far too short)'
+
+
+def _fmt_nothing_linked(ev, meta):
+    return 'Nothing could be linked', 'On the mount, but no file in it could be linked'
 
 
 def _fmt_disc_rip_rejected(ev, meta):
@@ -681,6 +689,8 @@ _CAUSE_FORMATTERS = {
     'plex_superseded_removed': _fmt_plex_superseded_removed,
     'import_misfiled': _fmt_import_misfiled,
     'disc_rip_rejected': _fmt_disc_rip_rejected,
+    'fake_release_rejected': _fmt_fake_release_rejected,
+    'nothing_linked': _fmt_nothing_linked,
     'wanted_wrong_content': _fmt_wanted_wrong_content,
     'debrid_add_failed': _fmt_debrid_add_failed,
     'debrid_add_via_search': _fmt_debrid_add_via_search,
@@ -889,7 +899,7 @@ FORMATTER_JS = r"""
     },
     alts_exhausted: function(){ return 'All alternative releases tried and failed'; },
     duplicate_skipped: function(ev,m){ return 'Skipped — already on ' + (m.provider||'debrid'); },
-    duplicate_linked: function(ev,m){ return 'Already on ' + (m.provider||'debrid') + ' — linked for import'; },
+    duplicate_linked: function(ev,m){ return 'Already on ' + (m.provider||'debrid') + ' — linking for import'; },
     blocklisted_hash: function(){ return 'Skipped — info hash is blocklisted'; },
     arr_feedback_blocklisted: function(ev,m){
       var arr = m.arr_service === 'sonarr' ? 'Sonarr' : (m.arr_service === 'radarr' ? 'Radarr' : 'arr');
@@ -921,6 +931,8 @@ FORMATTER_JS = r"""
       return 'Grabbed for ' + (m.grabbed_title || '?') + ' but ' + arr + ' imported it into ' + (m.imported_title || '?');
     },
     disc_rip_rejected: function(){ return 'Rejected — no usable media files'; },
+    fake_release_rejected: function(){ return 'Rejected — fake release'; },
+    nothing_linked: function(){ return 'Nothing could be linked'; },
     wanted_wrong_content: function(ev,m){ return 'Rejected — not what was wanted' + (m.reason ? ': ' + m.reason : ''); },
     debrid_add_failed: function(ev,m){ return 'Debrid add failed — ' + (m.error || 'unknown error'); },
     debrid_add_via_search: function(ev,m){ return 'Added to ' + (m.service || 'debrid') + ' via search'; },

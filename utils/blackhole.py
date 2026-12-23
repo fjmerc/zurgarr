@@ -3165,6 +3165,52 @@ class BlackholeWatcher:
             except Exception as e:
                 logger.debug(f"[blackhole] History log failed: {e}")
 
+        self._research_missing(filename, release_name, missing)
+
+    def _fake_reason(self, filename, mount_path, file_names):
+        """Why the grab at *mount_path* is a fake (its largest video is far
+        shorter than Sonarr/Radarr list), or None when it isn't or can't be
+        told.  Season packs and specials aren't judged.  Only files the
+        torrent itself holds (*file_names*) count: TorBox puts same-named
+        torrents in one folder, so an earlier fake's clip can be all that is
+        listed there when the genuine release arrives."""
+        from utils import media_check
+        try:
+            title, season, is_tv = parse_release_name(filename)
+            if not title or (is_tv and (not season or not _parse_episodes(filename))):
+                return None
+            from utils.arr_client import get_download_service
+            client, svc = get_download_service('show' if is_tv else 'movie')
+            if not client or svc not in ('sonarr', 'radarr'):
+                return None
+            entry = (client.find_series_in_library(title=title) if is_tv
+                     else client.find_movie_in_library(title=title))
+            if not isinstance(entry, dict) or not entry.get('runtime'):
+                return None
+            # A same-named film from another year has its own runtime
+            years = {int(y) for y in re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', filename)}
+            if not is_tv and entry.get('year') and years \
+                    and all(abs(y - entry['year']) > 1 for y in years):
+                return None
+            own = {os.path.basename(n).lower() for n in file_names or ()}
+            best, best_size = None, -1
+            files = ([mount_path] if os.path.isfile(mount_path) else
+                     [os.path.join(r, f) for r, _d, fs in os.walk(mount_path) for f in fs])
+            for path in files:
+                if (os.path.basename(path).lower() in own
+                        and os.path.splitext(path)[1].lower() in MEDIA_EXTENSIONS
+                        and 'sample' not in os.path.basename(path).lower()):
+                    size = os.path.getsize(path)
+                    if size > best_size:
+                        best, best_size = path, size
+            return media_check.too_short(best, entry['runtime'], is_tv) if best else None
+        except Exception as e:
+            logger.debug(f"[blackhole] Fake check failed for {filename}: {e}")
+            return None
+
+    def _research_missing(self, filename, release_name, missing):
+        """Have Sonarr search again for the episodes a bad release didn't
+        deliver (*missing*), once they have aired.  Never raises."""
         try:
             title, season, is_tv = parse_release_name(filename)
             if is_tv and season is not None and title:
@@ -3200,7 +3246,7 @@ class BlackholeWatcher:
                 client.ensure_and_search(
                     title, tmdb_id, season, missing,
                     prefer_debrid=True, respect_monitored=True, add_missing=False,
-                    cause='incomplete_release_research',
+                    cause='incomplete_release_research', aired_only=True,
                 )
         except Exception as e:
             logger.warning(
@@ -3655,7 +3701,7 @@ class BlackholeWatcher:
         return None
 
     def _reject_no_media(self, torrent_id, info, debrid, api_key, label, preexisting,
-                         since=None, source='Blackhole', why=None, wanted_key=None):
+                         since=None, source='Blackhole', why=None, wanted_key=None, fake=None):
         """A ready torrent with no recognized media file (a disc rip, or a
         fake release such as a lone '.exe') — or, with *why*, one a Wanted
         add delivered that isn't what it was added for (``wrong_content``):
@@ -3665,9 +3711,11 @@ class BlackholeWatcher:
         this add's — not *preexisting*, and
         created at or after *since* (an add of a hash the account already
         holds returns the older torrent) — and record what actually
-        happened."""
-        reason = f'not what was wanted: {why}' if why else 'no usable media files'
-        cause = 'wanted_wrong_content' if why else 'disc_rip_rejected'
+        happened.  *fake* (a video far too short to be real, see
+        utils/media_check) is handled like no media, with its own reason."""
+        reason = (f'not what was wanted: {why}' if why
+                  else f'fake release: {fake}' if fake else 'no usable media files')
+        cause = 'wanted_wrong_content' if why else 'fake_release_rejected' if fake else 'disc_rip_rejected'
         from utils.debrid_routing import created_since
         names = {'torbox': 'TorBox', 'realdebrid': 'Real-Debrid', 'alldebrid': 'AllDebrid'}
         where = names.get(debrid, debrid)
@@ -3721,6 +3769,8 @@ class BlackholeWatcher:
             done = ('blocklisted and ' if blocked else '') + fate
         if why:
             logger.warning(f"[blackhole] {label} is not what it was added for ({why}) — {done}.")
+        elif fake:
+            logger.warning(f"[blackhole] {label} is a fake ({fake}) — {done}.")
         else:
             logger.warning(f"[blackhole] No recognized media files in {label} — {done}.")
         if _history:
@@ -3740,6 +3790,9 @@ class BlackholeWatcher:
                 _notify('download_error', f'{source}: Wrong Content',
                         f'{label} is not what it was added for ({why}). '
                         f'{done[0].upper() + done[1:]}.', level='warning')
+            elif fake:
+                _notify('download_error', f'{source}: Fake Release',
+                        f'{label}: {fake}. {done[0].upper() + done[1:]}.', level='warning')
             else:
                 _notify('download_error', f'{source}: No Media Files',
                         f'{label} contains no recognized media files. '
@@ -4225,12 +4278,25 @@ class BlackholeWatcher:
         if fast and mount_path and mount_path.startswith(fast + os.sep):
             from utils.debrid_routing import TORBOX_FAST
             link_debrid = TORBOX_FAST
+        fake = self._fake_reason(filename, mount_path, file_names)
+        if fake:
+            self._reject_no_media(torrent_id, info, debrid, api_key, filename,
+                                  preexisting=preexisting, since=monitor_started, fake=fake)
+            self._research_missing(filename, release_name, sorted(_parse_episodes(filename)))
+            self._remove_pending(torrent_id)
+            return
+
         try:
             count = self._create_symlinks(matched_name, category, mount_path, label=label, debrid=link_debrid,
                                           display_name=os.path.splitext(filename)[0],
                                           file_scope=file_scope)
             if count > 0:
                 logger.info(f"[blackhole] Created {count} symlink(s) for {release_name}")
+                try:
+                    attempt_ledger.reset(self._no_link_key(
+                        self._extract_hash_from_info(info, debrid=debrid)))
+                except Exception as e:
+                    logger.debug(f"[blackhole] Link-attempt reset failed: {e}")
                 if _history:
                     _mt, _ep = _enrich_for_history(filename)
                     # info_hash + folder let the queue sweep tie the arr's
@@ -4275,6 +4341,13 @@ class BlackholeWatcher:
                     pass
             else:
                 logger.warning(f"[blackhole] No media files found to symlink for {release_name}")
+                if _history:
+                    _mt, _ep = _enrich_for_history(filename)
+                    _history.log_event('failed', filename, episode=_ep, source='blackhole',
+                                       detail='On the mount, but no file in it could be linked',
+                                       meta={'cause': 'nothing_linked', 'provider': debrid,
+                                             'torrent_id': str(torrent_id)},
+                                       media_title=_mt)
                 if file_scope:
                     # A TB-alt payload without the requested episode(s): the
                     # audit blocklists it and re-searches what's missing, so
@@ -5251,6 +5324,13 @@ class BlackholeWatcher:
         except (ValueError, TypeError):
             return 8
 
+    # Links tried from a torrent already in the account before giving up on it.
+    _NO_LINK_MAX = 3
+
+    @staticmethod
+    def _no_link_key(info_hash):
+        return f"nolink:{(info_hash or '').lower()}"
+
     def _link_existing_duplicate(self, filename, info_hash, debrid, api_key, label=None):
         """Hand a grab whose hash is already in the *debrid* account to the
         normal monitor, so the arr imports the existing torrent.
@@ -5270,6 +5350,11 @@ class BlackholeWatcher:
         """
         if not self.symlink_enabled:
             return None
+        no_link = self._no_link_key(info_hash)
+        if attempt_ledger.get(no_link) >= self._NO_LINK_MAX:
+            logger.warning(f"[blackhole] {filename}: {self._NO_LINK_MAX} attempts to link the "
+                           f"torrent already on {debrid} gave no file — reporting it failed")
+            return False
         try:
             from utils.search import find_existing_torrent_id
             torrent_id = find_existing_torrent_id(debrid, api_key, info_hash)
@@ -5284,6 +5369,7 @@ class BlackholeWatcher:
                 logger.debug(f"[blackhole] {filename}: torrent {torrent_id} already "
                              f"being monitored — dropping the repeat")
                 return True
+            attempt_ledger.bump(no_link)       # forgotten once a link is made
             self._start_monitor(torrent_id, filename, label=label, debrid=debrid,
                                 preexisting=True)
         except Exception as e:
@@ -5295,7 +5381,7 @@ class BlackholeWatcher:
         if _history:
             _mt, _ep = _enrich_for_history(filename)
             _history.log_event('cached', filename, episode=_ep, source='blackhole',
-                               detail=f'Already on {debrid} — linked for import',
+                               detail=f'Already on {debrid} — linking for import',
                                meta={'cause': 'duplicate_linked',
                                      'info_hash': info_hash,
                                      'provider': debrid,

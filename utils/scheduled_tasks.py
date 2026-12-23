@@ -611,6 +611,33 @@ def _attempt_arr_research(release_name, force_episodes=False):
         return True
 
 
+# This many links removed in one pass is worth telling the user about.
+MASS_REMOVAL_ALERT = 20
+
+
+def report_mass_removal(source, cause):
+    """Record and announce a pass that has removed ``MASS_REMOVAL_ALERT`` links.
+
+    Called the moment the count is reached, not when the pass ends: the pass
+    that removed 464 good links was cut off by a shutdown and never logged.
+    """
+    msg = (f'{MASS_REMOVAL_ALERT}+ library links removed in one pass — their files are '
+           f'gone from the debrid mount. Check the debrid accounts if that is unexpected.')
+    logger.warning(f"[{source}] {msg}")
+    if _history:
+        try:
+            _history.log_event('cleanup', 'Many Links Removed', source=source, detail=msg,
+                               meta={'cause': cause, 'deleted': MASS_REMOVAL_ALERT,
+                                     'mass_removal': True})
+        except Exception as e:
+            logger.debug(f"[{source}] Failed to log mass removal: {e}")
+    try:
+        from utils.notifications import notify
+        notify('health_error', 'Many Library Links Removed', msg, level='error')
+    except Exception as e:
+        logger.debug(f"[{source}] Mass-removal notification failed: {e}")
+
+
 def verify_symlinks():
     """Walk completed dir and local library for debrid-pointing symlinks, remove broken ones."""
     from utils.env import completed_dir_from_env
@@ -845,6 +872,8 @@ def verify_symlinks():
             os.remove(fpath)
             deleted += 1
             logger.info(f"[scheduler] Removed broken symlink: {fpath} -> {target}")
+            if deleted == MASS_REMOVAL_ALERT:
+                report_mass_removal('scheduler', 'task_verify_symlinks')
             if scan_dir in (local_tv, local_movies) and scan_dir:
                 _cleanup_empty_parents(fpath, scan_dir)
         except OSError as e:
@@ -1851,6 +1880,9 @@ def housekeeping():
 # Task: Config Backup (Priority 3)
 # ---------------------------------------------------------------------------
 
+_backup_ran = False     # config_backup has run since this start
+
+
 def config_backup():
     """Write a tar.gz backup archive to /config/backups/ and prune old ones.
 
@@ -1867,6 +1899,19 @@ def config_backup():
         keep = max(1, int(os.environ.get('CONFIG_BACKUP_RETENTION', '7')))
     except ValueError:
         keep = 7
+
+    # The first run comes 5 minutes after every start.  Without the check a
+    # day of restarts pushed all older backups out.  Later runs (the schedule,
+    # Run now) always make one.
+    global _backup_ran
+    first, _backup_ran = not _backup_ran, True
+    try:
+        newest = max((os.path.getmtime(os.path.join(backup_dir, b['name']))
+                      for b in _backup.list_backups(backup_dir)), default=None)
+    except OSError:
+        newest = None
+    if first and newest is not None and 0 <= time.time() - newest < _get_interval('CONFIG_BACKUP_INTERVAL') / 2:
+        return {'status': 'success', 'message': 'Last backup is recent — none made', 'items': 0}
 
     try:
         archive = _backup.create_backup_file(

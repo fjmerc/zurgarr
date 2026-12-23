@@ -62,6 +62,7 @@ _DISMISSED_ITEMS_CAP = 50
 # Cause slugs that mean "this attempt failed / went nowhere".
 _FAILURE_CAUSES = frozenset((
     'debrid_add_failed', 'symlink_create_failed', 'disc_rip_rejected',
+    'fake_release_rejected', 'nothing_linked',
     'terminal_error', 'uncached_timeout', 'uncached_rejected',
     'incomplete_release', 'alts_exhausted', 'blocklisted_hash',
     'debrid_unavailable_marked', 'debrid_filtered', 'wanted_rd_uncached',

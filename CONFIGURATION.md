@@ -342,7 +342,7 @@ homelab-scale installs — most users don't need to touch these.
 | `PREFERENCE_ENFORCE_INTERVAL` | Seconds between preference-enforcement passes | `21600` (6h) |
 | `HOUSEKEEPING_INTERVAL` | Seconds between housekeeping (history prune, cache rotation) | `86400` (24h) |
 | `CONFIG_BACKUP_INTERVAL` | Seconds between scheduled config backups (archive of `.env`, `settings.json`, `library_prefs.json`, `blocklist.json`). `0` disables scheduled backups — manual backup/restore in the Settings UI still work | `86400` (24h) |
-| `CONFIG_BACKUP_RETENTION` | Number of scheduled backup archives to retain. Older ones are pruned after each run | `7` |
+| `CONFIG_BACKUP_RETENTION` | Number of scheduled backup archives to retain. Older ones are pruned after each run. A restart within half an interval of the last backup makes no new one | `7` |
 | `CONFIG_BACKUP_DIR` | Directory that receives scheduled backup archives. Pre-restore snapshots also land here (under `pre-restore-<timestamp>/` subdirs) | `/config/backups` |
 | `MOUNT_LIVENESS_INTERVAL` | Seconds between rclone mount liveness probes | `60` (1m) |
 | `MOUNT_SELFHEAL_ENABLED` | When the liveness probe finds a dead FUSE mount (stale mount-table entry after a container recreate — rclone crashloops on "directory already mounted"), automatically lazy-unmount the corpse and restart the owning rclone process. Fires only after 2 consecutive dead probes, only for the dead-daemon signature (never a merely slow or rate-limited mount), at most once per 10 minutes per mount. Also retries mounts that were *skipped at startup* because their WebDAV endpoint was unreachable (e.g. container started before the host network was ready) — first retry immediate, then at most once per 10 minutes per mount, until the mount comes up. Set `false` to require manual recovery | `true` |
@@ -354,7 +354,7 @@ homelab-scale installs — most users don't need to touch these.
 | Variable | Description | Default |
 |---|---|---|
 | `ZURGARR_LOG_LEVEL` | [Zurgarr log level](https://docs.python.org/3/library/logging.html#logging-levels) | `INFO` |
-| `ZURGARR_LOG_COUNT` | Rotated log files to retain | `2` |
+| `ZURGARR_LOG_COUNT` | Rotated log files to retain (one a day, more on busy days) | `14` |
 | `ZURGARR_LOG_SIZE` | Max log file size before rotation (`K`/`M`/`G`) | `10M` |
 | `COLOR_LOG_ENABLED` | Colored console output | `false` |
 | `GITHUB_TOKEN` | [GitHub token](https://github.com/settings/tokens) — avoids rate limits, required for Zurg nightly | |

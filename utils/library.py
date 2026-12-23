@@ -2119,6 +2119,7 @@ def arr_title_maps(entries, client, is_tv):
             'id': e.get('id'),
             'tmdb_id': e.get('tmdbId'),
             'client': client,
+            'runtime': e.get('runtime'),
         }
         if is_tv:
             info['tvdb_id'] = e.get('tvdbId')
@@ -6643,7 +6644,7 @@ class LibraryScanner:
                             show['title'], show_tmdb_id, sn, ep_nums,
                             prefer_debrid=route, respect_monitored=respect_mon,
                             skip_has_file=route is not True, add_missing=False,
-                            cause=search_cause,
+                            cause=search_cause, aired_only=True,
                         )
                         status = result.get('status', '')
                         if status in ('sent', 'pending'):
@@ -8837,6 +8838,33 @@ class LibraryScanner:
                 except Exception as e:
                     logger.warning(f"[library] Failed to re-route movie {norm_title!r}: {e}")
 
+    _FAKE_PROBES_PER_SCAN = 20
+
+    def _is_fake_video(self, path, listed_minutes, is_tv):
+        """True when the scan must not link *path*: it is far shorter than the
+        film/episode it is named after.  Only files small for their listed
+        runtime are opened, at most ``_FAKE_PROBES_PER_SCAN`` per scan (the
+        rest are linked as before), and a verdict is remembered."""
+        from utils import media_check
+        if not media_check.suspiciously_small(path, listed_minutes):
+            return False
+        # getattr: tests build the scanner without __init__
+        seen = self.__dict__.setdefault('_fake_verdicts', {})
+        try:
+            key = (path, os.path.getsize(path))
+        except OSError:
+            return False
+        if key not in seen:
+            if self.__dict__.get('_fake_probes_left', self._FAKE_PROBES_PER_SCAN) <= 0:
+                return False
+            self._fake_probes_left = self.__dict__.get(
+                '_fake_probes_left', self._FAKE_PROBES_PER_SCAN) - 1
+            why = media_check.too_short(path, listed_minutes, is_tv)
+            seen[key] = bool(why)
+            if why:
+                logger.warning("[library] Not linking %s — %s", path, why)
+        return seen[key]
+
     def _cleanup_broken_debrid_symlinks(self):
         """Remove broken debrid symlinks from local library directories.
 
@@ -8903,6 +8931,7 @@ class LibraryScanner:
                          "skipping broken symlink cleanup")
             return
 
+        from utils.scheduled_tasks import MASS_REMOVAL_ALERT, report_mass_removal
         removed = 0
         # Unique release names of deleted symlinks; fed to _attempt_arr_research
         # below so Sonarr/Radarr can re-search disappeared content.  Mirrors the
@@ -8989,6 +9018,8 @@ class LibraryScanner:
                                     try:
                                         os.unlink(fpath)
                                         removed += 1
+                                        if removed == MASS_REMOVAL_ALERT:
+                                            report_mass_removal('library', 'library_symlink_cleanup')
                                         # INFO, like verify_symlinks: a removal
                                         # must be traceable afterwards
                                         logger.info(
@@ -9338,6 +9369,7 @@ class LibraryScanner:
         phantom_sources = 0
         symlinked_shows = set()   # titles that got new symlinks
         symlinked_movies = set()  # titles that got new symlinks
+        self._fake_probes_left = self._FAKE_PROBES_PER_SCAN
         # Per-title details for the activity event: set of new basenames
         # linked this scan, their total size, and the best-guess "replaces"
         # filename pulled from the prior state.
@@ -9567,6 +9599,8 @@ class LibraryScanner:
                 real_debrid = os.path.realpath(os.path.join(mount_dir, media_rel))
                 if real_debrid in fresh_handoffs:
                     continue   # Radarr is about to import the blackhole's hand-off
+                if self._is_fake_video(real_debrid, (arr_info or {}).get('runtime'), False):
+                    continue
                 symlink_target = _resolve_symlink_target(real_debrid)
                 if symlink_target is None:
                     continue
@@ -9774,6 +9808,9 @@ class LibraryScanner:
                         real_debrid = os.path.realpath(debrid_path)
                         if real_debrid in fresh_handoffs:
                             continue   # Sonarr is about to import the blackhole's hand-off
+                        if snum and self._is_fake_video(
+                                real_debrid, (arr_info or {}).get('runtime'), True):
+                            continue
                         symlink_target = _resolve_symlink_target(real_debrid)
                         if symlink_target is None:
                             continue

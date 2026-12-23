@@ -79,7 +79,7 @@ def add(info_hash, title, reason='', source='manual'):
 
         _entries[entry_id] = entry
         _hash_index[info_hash] = entry_id
-        norm = _norm_title(title)
+        norm = _title_key(entry)
         if norm:
             _title_index[norm] = entry_id
 
@@ -117,12 +117,12 @@ def remove(entry_id):
         if h and _hash_index.get(h) == entry_id:
             del _hash_index[h]
 
-        norm = _norm_title(entry.get('title', ''))
+        norm = _title_key(entry)
         if norm and _title_index.get(norm) == entry_id:
             # Check if another entry shares the same normalized title
             replacement = None
             for eid, e in _entries.items():
-                if _norm_title(e.get('title', '')) == norm:
+                if _title_key(e) == norm:
                     replacement = eid
                     break
             if replacement:
@@ -176,11 +176,11 @@ def expire():
             h = (entry.get('info_hash') or '').upper()
             if h and _hash_index.get(h) == entry_id:
                 del _hash_index[h]
-            norm = _norm_title(entry.get('title', ''))
+            norm = _title_key(entry)
             if norm and _title_index.get(norm) == entry_id:
                 replacement = None
                 for eid, e in _entries.items():
-                    if _norm_title(e.get('title', '')) == norm:
+                    if _title_key(e) == norm:
                         replacement = eid
                         break
                 if replacement:
@@ -253,6 +253,22 @@ def _norm_title(title):
     return t
 
 
+def _title_key(entry):
+    """The key *entry* blocks a release folder under, or ''.
+
+    Grabs are recorded under their drop file's name; the folder has no
+    ``.magnet``/``.torrent``, so it is dropped here or the folder never
+    matches.  Kept for a release blocked only because its download didn't
+    finish: that says nothing about the content, and once it does finish the
+    library must be able to link it.
+    """
+    title = entry.get('title') or ''
+    reason = entry.get('reason') or ''
+    if reason != UNCACHED_TIMEOUT_REASON and not reason.startswith('Terminal error'):
+        title = re.sub(r'\.(magnet|torrent)$', '', title.strip(), flags=re.IGNORECASE)
+    return _norm_title(title)
+
+
 def _load():
     """Load entries from the JSON file into memory. NOT thread-safe — caller must ensure safety."""
     global _entries, _hash_index, _title_index
@@ -284,7 +300,7 @@ def _load():
         h = (entry.get('info_hash') or '').upper()
         if h:
             _hash_index[h] = entry_id
-        norm = _norm_title(entry.get('title', ''))
+        norm = _title_key(entry)
         if norm:
             _title_index[norm] = entry_id
 

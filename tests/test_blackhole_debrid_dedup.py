@@ -10,6 +10,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _fresh_attempts(monkeypatch):
+    """The tests share one hash: link attempts must not add up across them."""
+    monkeypatch.setattr('utils.attempt_ledger._state', {})
+
+
 @pytest.fixture
 def handler(tmp_dir):
     """Build a BlackholeWatcher bypassing __init__ so we isolate the

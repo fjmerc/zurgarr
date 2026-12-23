@@ -305,7 +305,7 @@ def get_logger(log_name='ZURGARR', log_dir='./log'):
     try:
         backupCount = int(backupCount_env)
     except (ValueError, TypeError):
-        backupCount = 2
+        backupCount = 14
     log_level_env = os.environ.get('ZURGARR_LOG_LEVEL', '').strip()
     if log_level_env:
         log_level = log_level_env.upper()

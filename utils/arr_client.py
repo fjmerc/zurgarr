@@ -47,6 +47,18 @@ _RETRY_COUNTED_CAUSES = frozenset({
 })
 
 
+def _airs_later(ep):
+    """True when *ep* hasn't aired yet: its air time is still to come, or
+    Sonarr lists none (same rule as ``search_missing_episodes``)."""
+    try:
+        aired = datetime.datetime.fromisoformat(str(ep.get('airDateUtc')).replace('Z', '+00:00'))
+    except (ValueError, TypeError):
+        return True
+    if aired.tzinfo is None:
+        aired = aired.replace(tzinfo=datetime.timezone.utc)
+    return aired > datetime.datetime.now(datetime.timezone.utc)
+
+
 class ArrUnavailable(Exception):
     """A ``strict=True`` request got no answer from the arr (connection
     error, timeout, 5xx/408/429, cut-off or unparseable body — e.g. a proxy
@@ -2077,7 +2089,7 @@ class SonarrClient(_ArrClientBase):
 
     def ensure_and_search(self, title, tmdb_id, season_number, episode_numbers,
                           prefer_debrid=None, respect_monitored=False, skip_has_file=False,
-                          add_missing=True, cause=None):
+                          add_missing=True, cause=None, aired_only=False):
         """High-level: ensure series exists in Sonarr, then search for episodes.
 
         Args:
@@ -2099,6 +2111,9 @@ class SonarrClient(_ArrClientBase):
                 (a same-name show's packs added the wrong series this way).
             cause: ``CAUSE_*`` slug recorded on the search it triggers, so the
                 Activity page can say why it ran.
+            aired_only: When True, episodes Sonarr says haven't aired yet are
+                left out.  Background searches pass it: before the air time
+                all there is to find is fakes.
 
         Returns dict with status info, or raises on failure.
         """
@@ -2166,11 +2181,15 @@ class SonarrClient(_ArrClientBase):
         no_file_ids = []
         ep_number = {}  # episode id -> episode number, for 'searched_episodes'
         matched_any = False  # saw a requested (season, episode) regardless of monitor filter
+        unaired = 0
         for ep in episodes:
             if (ep.get('seasonNumber') == season_number
                     and ep.get('episodeNumber') in episode_numbers):
                 matched_any = True
                 if respect_monitored and not ep.get('monitored'):
+                    continue
+                if aired_only and _airs_later(ep):
+                    unaired += 1
                     continue
                 ep_id = ep.get('id')
                 if ep_id is not None:
@@ -2187,6 +2206,12 @@ class SonarrClient(_ArrClientBase):
                     'status': 'pending',
                     'service': 'sonarr',
                     'message': f'Added {title} to Sonarr — episode data is loading. Try again in a moment.',
+                }
+            if unaired:
+                return {
+                    'status': 'skipped',
+                    'service': 'sonarr',
+                    'message': f"Requested episodes of {title} S{season_number:02d} haven't aired yet",
                 }
             # Distinguish "all matched episodes were unmonitored" (respect user
             # intent — caller must not treat as error) from "nothing matched at

@@ -41,6 +41,9 @@ _RESCUE_READY_TIMEOUT = 60              # max wall-clock seconds to wait for a T
 _RESCUE_POLL_INTERVAL = 3               # seconds between TB status polls during rescue
 _PERSIST_EVERY = 25                     # incremental save every N probes
 _VALID_STATUSES = ('healthy', 'blocked', 'unknown')
+# Probes in a row without a verdict → wait before the next one.
+_UNKNOWN_BACKOFF = ((8, 7 * 24 * 3600), (5, 3 * 24 * 3600), (3, 24 * 3600))
+_UNKNOWN_REPORT_AT = 5                  # reported once, on this many in a row
 
 # Future-dated tolerance: a state ts more than 24h ahead of now is rejected
 # as clock skew or tampering. Matches _load_webdav_capability in library.py.
@@ -425,11 +428,30 @@ def _provider_card(service, tb_rescued_total=0):
 # Sweep
 # ---------------------------------------------------------------------------
 
+def _report_undecided(names):
+    """Tell the user once about torrents Real-Debrid keeps failing on."""
+    shown = ', '.join(names[:5]) + (f' and {len(names) - 5} more' if len(names) > 5 else '')
+    msg = (f'Real-Debrid failed {_UNKNOWN_REPORT_AT} checks in a row on {len(names)} '
+           f'torrent(s), probably dead there: {shown}')
+    logger.warning(f"[debrid_health] {msg}")
+    try:
+        from utils.notifications import notify
+        notify('retry_giveup', 'Real-Debrid Torrents Failing', msg, level='warning')
+    except Exception as e:
+        logger.debug(f"[debrid_health] notify failed: {e}")
+
+
 def _should_skip(torrent_hash, state, now):
     """TTL skip rule. Only ``healthy`` entries within ``_PROBE_TTL``
     are skipped — ``blocked`` re-probes so we notice if RD reverses
-    the filter; ``unknown`` re-probes ASAP since we don't have a verdict."""
+    the filter; ``unknown`` re-probes since we don't have a verdict, but
+    ever less often once several probes in a row gave none."""
     entry = state['probed'].get(torrent_hash)
+    if isinstance(entry, dict) and entry.get('status') == 'unknown':
+        ts, n = entry.get('ts', 0), entry.get('unknown_count', 0)
+        wait = next((w for least, w in _UNKNOWN_BACKOFF
+                     if isinstance(n, int) and n >= least), 0)
+        return isinstance(ts, (int, float)) and (now - ts) < wait
     if not isinstance(entry, dict) or entry.get('status') != 'healthy':
         return False
     ts = entry.get('ts', 0)
@@ -1124,6 +1146,7 @@ def _run_sweep():
     # module-level) so a future sweep can re-surface the same drift if
     # nothing's been fixed.
     unhandled_reasons_seen = set()
+    undecided = []      # torrents reaching _UNKNOWN_REPORT_AT in this sweep
 
     for i, (tid, torrent_hash, filename) in enumerate(capped):
         if _stop_event.is_set():
@@ -1144,6 +1167,12 @@ def _run_sweep():
             'torrent_id': tid,
             'filename': filename,
         }
+        if status == 'unknown':
+            before = state['probed'].get(torrent_hash)
+            before = before.get('unknown_count', 0) if isinstance(before, dict) else 0
+            entry['unknown_count'] = (before if isinstance(before, int) else 0) + 1
+            if entry['unknown_count'] == _UNKNOWN_REPORT_AT:
+                undecided.append(filename or tid)
 
         # Only act on confirmed filter-blocks ('infringing_file', the
         # RD May-2026 keyword filter return).  HTTP 404 from
@@ -1290,6 +1319,9 @@ def _run_sweep():
 
     with _lock:
         _save_state(state)
+
+    if undecided:
+        _report_undecided(undecided)
 
     msg_parts = [
         f"probed {counts['probed']}",
