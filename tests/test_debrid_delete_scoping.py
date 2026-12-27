@@ -436,6 +436,10 @@ class _MovieScanner:
     def movie_local_copy_problem(self, norm, year=None):
         return None if self._has_local else "no real local video file (links and extras don't count)"
 
+    def split_film_releases(self, matches, service=None, strict=True):
+        from utils.debrid_client import split_film_packs
+        return split_film_packs(matches)
+
     def refresh(self):
         pass
 
@@ -497,6 +501,69 @@ def test_confirm_deletes_movie_with_local_copy(status_server_harness, monkeypatc
     assert status == 200
     assert body['status'] == 'removed'
     assert deleted == [{'id': '7', 'service': 'torbox'}]
+
+
+def _film_pack(tid='8'):
+    return {'id': tid, 'filename': 'The Film Complete Series 1080p', 'hash': 'h2',
+            'parsed_title': 'the film', 'year': None, 'service': 'torbox'}
+
+
+def test_pack_of_films_is_kept_from_a_movies_removal(status_server_harness, monkeypatch):
+    """A local copy of one film doesn't cover the pack's others."""
+    deleted = []
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _MovieScanner(True))
+    monkeypatch.setattr('utils.debrid_client.has_configured_debrid', lambda: True)
+    monkeypatch.setattr('utils.debrid_client.find_torrents_by_title_multi',
+                        lambda norms, target_year=None: ([_movie_torrent(), _film_pack()], {}))
+    monkeypatch.setattr('utils.debrid_client.delete_torrents_multi',
+                        lambda items: (deleted.extend(items), (len(items), []))[1])
+    req = {'title': 'The Film', 'year': 2026, 'type': 'movie'}
+    _status, body = status_server_harness.post_json('/api/library/remove-debrid', req)
+    assert [t['id'] for t in body['torrents']] == ['7']
+    assert 'several films' in body['kept'][0]['kept_reason']
+    _status, body = status_server_harness.post_json(
+        '/api/library/remove-debrid/confirm',
+        dict(req, items=[{'id': '7', 'service': 'torbox'}, {'id': '8', 'service': 'torbox'}]))
+    assert [d['id'] for d in deleted] == ['7']
+    assert 'several films' in body['skipped'][0]['reason']
+
+
+@pytest.mark.parametrize('name, tv', [
+    ('The Gentlemen S02E04 The Bigger Picture 1080p WEB-DL', True),
+    ('The.Gentlemen.S01.COMPLETE.1080p.WEB', True),
+    ('The Gentlemen Season 2 1080p', True),
+    ('The.Gentlemen.2019.1080p.BluRay', False),
+    ('Se7en.1995.1080p.BluRay', False),
+])
+def test_a_movies_removal_keeps_a_shows_releases(name, tv):
+    """Found on real data: the film and the series "The Gentlemen" share a
+    title, and one episode's only cloud copy was offered with the film."""
+    from utils.debrid_client import split_film_packs
+    ok, kept = split_film_packs([{'id': '1', 'filename': name}])
+    assert (len(ok), len(kept)) == ((0, 1) if tv else (1, 0))
+    if tv:
+        assert 'TV' in kept[0]['kept_reason']
+
+
+def test_deleting_a_movie_keeps_a_pack_of_films(status_server_harness, monkeypatch):
+    from unittest.mock import MagicMock
+    debrid, radarr = MagicMock(), MagicMock()
+    debrid.find_torrents_by_title.return_value = [_movie_torrent(), _film_pack()]
+    debrid.delete_torrent.return_value = True
+    radarr.delete_movie.return_value = {'status': 'deleted'}
+    monkeypatch.setattr('utils.library.get_scanner', lambda: _MovieScanner(True))
+    monkeypatch.setattr('utils.debrid_client.get_debrid_client', lambda: (debrid, 'torbox'))
+    monkeypatch.setattr('utils.arr_client.get_download_service', lambda t: (radarr, 'radarr'))
+    monkeypatch.setattr('utils.library.remove_title_symlinks', lambda *a, **k: [])
+    monkeypatch.setattr('utils.library_prefs.remove_preference', lambda n: None)
+    monkeypatch.setattr('utils.library_prefs.clear_pending', lambda *a: None)
+    monkeypatch.setattr('utils.tmdb.remove_cached_entry', lambda *a, **k: None)
+    monkeypatch.setattr('utils.history.log_event', lambda *a, **k: None)
+    monkeypatch.setattr('utils.notifications.notify', lambda *a, **k: None)
+    status, _body = status_server_harness.post_json(
+        '/api/library/delete', {'title': 'The Film', 'type': 'movie', 'year': 2026})
+    assert status == 200
+    assert [c.args[0] for c in debrid.delete_torrent.call_args_list] == ['7']
 
 
 def test_movie_has_local_copy_rejects_empty_title(tmp_path):

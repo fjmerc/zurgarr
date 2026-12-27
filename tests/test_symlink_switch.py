@@ -361,7 +361,16 @@ class TestAutoEnforcement:
             with open(p, 'wb') as f:
                 f.write(b'x' * 1024)
             out[(n, sn, en)] = p
+        for debrid in path_index.values():      # ...and the cloud copy itself
+            os.makedirs(os.path.dirname(debrid), exist_ok=True)
+            open(debrid, 'w').close()
         return out
+
+    @staticmethod
+    def _cloud_film(tmp_dir, folder):
+        d = os.path.join(tmp_dir, 'mount', 'movies', folder)
+        os.makedirs(d)
+        open(os.path.join(d, 'film.mkv'), 'w').close()
 
     @staticmethod
     def _real_local_movie(tmp_dir, title, year):
@@ -544,6 +553,7 @@ class TestAutoEnforcement:
 
     def test_prefer_local_rd_single_file_movie_still_deleted(self, tmp_dir, monkeypatch):
         """RD lists a single-file torrent as "X.mkv"; Zurg's folder is "X"."""
+        self._cloud_film(tmp_dir, 'Movie.2020.1080p.WEB')
         c = self._prefer_local_movie(tmp_dir, monkeypatch, 'Movie.2020.1080p.WEB', [
             {'id': 'R1', 'filename': 'Movie.2020.1080p.WEB.mkv', 'parsed_title': 'Movie', 'year': 2020}])
         c.delete_torrent.assert_called_once_with('R1')
@@ -551,6 +561,7 @@ class TestAutoEnforcement:
     def test_prefer_local_torbox_folder_name_still_deleted(self, tmp_dir, monkeypatch):
         """TorBox's display name differs from its mount folder; the match's
         ``folder`` (from its files) and the dropped '&' still line up."""
+        self._cloud_film(tmp_dir, 'Fast  Furious 2009 1080p')
         c = self._prefer_local_movie(tmp_dir, monkeypatch, 'Fast  Furious 2009 1080p', [
             {'id': 'T1', 'filename': 'Fast and Furious 2009', 'folder': 'Fast & Furious 2009 1080p',
              'parsed_title': 'Movie', 'year': 2020}])
@@ -616,6 +627,7 @@ class TestAutoEnforcement:
         scanner = self._make_scanner(local_tv, monkeypatch)
         from utils.library import _normalize_title
         norm = _normalize_title('Movie')
+        self._cloud_film(tmp_dir, 'Movie.2020.1080p')
         movie = {'title': 'Movie', 'year': 2020, 'source': 'both',
                  'path': os.path.join(tmp_dir, 'mount', 'movies', 'Movie.2020.1080p'),
                  'local_path': self._real_local_movie(tmp_dir, 'Movie', 2020)}
@@ -628,6 +640,321 @@ class TestAutoEnforcement:
         with patch('utils.debrid_client.get_debrid_client', return_value=(mock_client, 'realdebrid')):
             scanner._enforce_preferences([], [movie], {norm: 'prefer-local'}, {}, {})
         mock_client.delete_torrent.assert_called_once_with('M1')
+
+    def _prefer_local_pack(self, tmp_dir, monkeypatch, extra=(), remove=False):
+        """Prefer-local with S01E01 of "Show Complete Series" also local;
+        *extra* files sit in the pack too.  Returns the deleted ids."""
+        import shutil
+        local_tv = os.path.join(tmp_dir, 'tv')
+        os.makedirs(local_tv)
+        monkeypatch.setenv('BLACKHOLE_RCLONE_MOUNT', os.path.join(tmp_dir, 'mount'))
+        monkeypatch.setenv('BLACKHOLE_SYMLINK_TARGET_BASE', '/mnt/debrid')
+        monkeypatch.setenv('LIBRARY_PREFERENCE_AUTO_ENFORCE', 'true')
+        scanner = self._make_scanner(local_tv, monkeypatch)
+        from utils.library import _normalize_title
+        norm = _normalize_title('Show')
+        pack = os.path.join(tmp_dir, 'mount', 'shows', 'Show Complete Series')
+        path_index = {(norm, 1, 1): os.path.join(pack, 'Show S01', 'Show.S01E01.mkv')}
+        local = self._real_local_index(tmp_dir, path_index)
+        for rel in extra:
+            f = os.path.join(pack, rel)
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            open(f, 'w').close()
+        if remove:
+            shutil.rmtree(pack)
+        client = MagicMock()
+        client.find_torrents_by_title.return_value = [
+            {'id': 'P', 'filename': 'Show Complete Series', 'parsed_title': 'Show', 'year': None}]
+        client.delete_torrent.return_value = True
+        with patch('utils.debrid_client.get_debrid_client', return_value=(client, 'realdebrid')):
+            scanner._enforce_preferences([self._make_show('Show', [(1, 1, 'both')])], [],
+                                         {norm: 'prefer-local'}, path_index, local)
+        return [c.args[0] for c in client.delete_torrent.call_args_list]
+
+    @pytest.mark.parametrize('extra, deleted', [
+        ((), ['P']),
+        (('Show S01/Show.S01E01.720p.mkv',), ['P']),       # another copy of a local episode
+        (('sample.mkv', 'Extras/Making of.mkv', 'info.nfo'), ['P']),
+        (('The Movie.mkv',), []),                          # the scan never lists this
+        (('Films/The Movie.mkv',), []),
+        (('Show S02/Show.S02E01.mkv',), []),
+        # S01E01 by number, but another show's (or nobody's)
+        (('Show Atlantis/Season 1/Show Atlantis S01E01.mkv',), []),
+        (('Other/01.mkv',), []),
+        (('Show (2005) S01/Show.S01E01.mkv',), []),        # a reboot's folder
+        # "Specials" and a title word like "Trailer" aren't extras
+        (('Specials/Show S00E01.mkv',), []),
+        # video the library doesn't list at all
+        (('Show S02/Show.S02E01.mpg',), []),
+        (('Show S02/disc.iso',), []),
+        (('Trailer Park Show The Movie/film.mkv',), []),
+        # more episodes than the first number says
+        (('Show S01/Show.S01E01E02.mkv',), []),
+        (('Show S01/Show.S01E100.mkv',), []),
+    ])
+    def test_prefer_local_keeps_a_pack_with_video_not_held_locally(
+            self, tmp_dir, monkeypatch, extra, deleted):
+        assert self._prefer_local_pack(tmp_dir, monkeypatch, extra) == deleted
+
+    def test_prefer_local_keeps_a_pack_it_cannot_read(self, tmp_dir, monkeypatch):
+        assert self._prefer_local_pack(tmp_dir, monkeypatch, remove=True) == []
+
+    def test_prefer_local_keeps_a_pack_whose_files_dont_show_yet(self, tmp_dir, monkeypatch):
+        """TorBox can list a folder minutes before its files."""
+        from utils import library
+        pack = os.path.join(tmp_dir, 'Show Complete Series')
+        os.makedirs(pack)
+        indexed = [((1, 1), os.path.join(pack, 'Show S01', 'Show.S01E01.mkv')),
+                   ((1, 2), os.path.join(pack, 'Show S01', 'Show.S01E02.mkv'))]
+        assert library._show_release_problem(pack, indexed, {(1, 1), (1, 2)})
+        os.makedirs(os.path.dirname(indexed[0][1]))
+        open(indexed[0][1], 'w').close()
+        assert library._show_release_problem(pack, indexed, {(1, 1), (1, 2)})      # one of the two
+        open(indexed[1][1], 'w').close()
+        assert library._show_release_problem(pack, indexed, {(1, 1), (1, 2)}) is None
+
+    def test_prefer_local_season_only_folder_matches_by_path(self, tmp_dir):
+        """A "Season 2" pack's own numbers aren't the library's."""
+        from utils import library
+        pack = os.path.join(tmp_dir, 'Season 2')
+        os.makedirs(pack)
+        f = os.path.join(pack, 'Show.S02E12.Title.mkv')
+        open(f, 'w').close()
+        assert library._show_release_problem(pack, [((3, 1), f)], {(3, 1)}) is None
+        open(os.path.join(pack, 'Show.S02E13.mkv'), 'w').close()
+        assert library._show_release_problem(pack, [((3, 1), f)], {(3, 1)})
+
+    def test_prefer_local_ampersand_path_matches_the_mounts_spelling(self, tmp_dir):
+        from utils import library
+        disk = os.path.join(tmp_dir, 'A  B S01')
+        os.makedirs(disk)
+        open(os.path.join(disk, 'A  B S01E01.mkv'), 'w').close()
+        listed = os.path.join(tmp_dir, 'A & B S01')
+        assert library._show_release_problem(
+            listed, [((1, 1), os.path.join(listed, 'A & B S01E01.mkv'))], {(1, 1)}) is None
+
+    def test_prefer_local_movie_keeps_a_folder_with_no_video_yet(self, tmp_dir, monkeypatch):
+        assert not self._prefer_local_films(tmp_dir, monkeypatch, 'Movie 1080p', {})
+
+    @pytest.mark.parametrize('name, episode', [
+        ('Show.S01E01.1080p.WEB.x264.mkv', (1, 1)),
+        ('Show S01E01 Pilot 720p.mkv', (1, 1)),
+        ('Show.S01E01.10bit.mkv', (1, 1)),
+        ('Show.S01E100.mkv', (1, 100)),
+        ('Show.S01E01.4K.mkv', (1, 1)),
+        ('Show.S01E01.2019.mkv', (1, 1)),
+        # anything that may be more, or other, than one episode
+        ('Show.S21E1001.mkv', None),
+        ('Show.S01E01E02.mkv', None),
+        ('Show.S01E01-E02.mkv', None),
+        ('Show S01E01 and E02.mkv', None),
+        ('Show S01E01 to E02.mkv', None),
+        ('Show S01E01+02.mkv', None),
+        ('Show S01E01_02.mkv', None),
+        ('Show S01E01 - 02.mkv', None),
+        ('Show S01E01 & 02.mkv', None),
+        ('Show S01E01.02.mkv', None),
+        ('Show S01E01 S01E05.mkv', None),
+        ('Show 1x01.mkv', None),
+    ])
+    def test_clear_episode(self, name, episode):
+        from utils import library
+        assert library._clear_episode(name) == episode
+
+    def test_local_episodes_need_a_real_file_now(self, tmp_dir):
+        from utils import library
+
+        def have(name, make=True, key=(1, 1)):
+            f = os.path.join(tmp_dir, name)
+            if make:
+                open(f, 'w').close()
+            return library._local_episodes({'show'}, {('show',) + key: f})
+        assert have('Show - S01E01-E02.mkv') == {(1, 1), (1, 2)}
+        assert have('Show S01E03.mkv', make=False, key=(1, 3)) == set()     # deleted since
+        assert have('Show S21E1000.mkv', key=(21, 10)) == set()
+        os.symlink(os.path.join(tmp_dir, 'Show - S01E01-E02.mkv'), os.path.join(tmp_dir, 'l S01E01.mkv'))
+        assert library._local_episodes(
+            {'show'}, {('show', 1, 1): os.path.join(tmp_dir, 'l S01E01.mkv')}) == set()
+
+    def _pack_problem(self, tmp_dir, folder, names, indexed, local):
+        from utils import library
+        pack = os.path.join(tmp_dir, folder)
+        for n in names:
+            os.makedirs(os.path.dirname(os.path.join(pack, n)), exist_ok=True)
+            open(os.path.join(pack, n), 'w').close()
+        return library._show_release_problem(
+            pack, [(k, os.path.join(pack, n)) for k, n in indexed], local)
+
+    def test_harmless_extras_dont_keep_a_release(self, tmp_dir):
+        ep, sample = 'show.s01e01-grp.mkv', 'show.s01e01-grp-sample.mkv'
+        assert self._pack_problem(tmp_dir, 'Show S01', [ep, sample, 'Subs.zip'],
+                                  [((1, 1), sample)], {(1, 1)}) is None
+        assert self._pack_problem(tmp_dir, 'Show S02', ['Show S02E01.mkv', 'Specials/Show S00E01.mkv'],
+                                  [((2, 1), 'Show S02E01.mkv')], {(2, 1), (0, 1)}) is None
+
+    @pytest.mark.parametrize('extra', ['S02E01.m2v', 'S02E01.mk3d', 'x.r00', 'x.001', 'x.tar'])
+    def test_rare_video_kinds_keep_a_release(self, tmp_dir, extra):
+        assert self._pack_problem(tmp_dir, 'Show S01', ['Show S01E01.mkv', extra],
+                                  [((1, 1), 'Show S01E01.mkv')], {(1, 1)})
+
+    def test_files_titled_unlike_their_folder_keep_it(self, tmp_dir):
+        """A spin-off alone in a folder looks just like a translated title."""
+        assert self._pack_problem(tmp_dir, 'Show S01', ['Spinoff S01E01.mkv'],
+                                  [((1, 1), 'Spinoff S01E01.mkv')], {(1, 1)})
+        assert self._pack_problem(tmp_dir, 'Show S03', ['S03E01.mkv'],
+                                  [((3, 1), 'S03E01.mkv')], {(3, 1)}) is None
+
+    def test_removing_a_show_keeps_an_unscanned_release_of_another_year(self, tmp_dir, monkeypatch):
+        sc = self._remove_scanner(tmp_dir, monkeypatch)
+        for y in ('1978', '2004'):
+            d = os.path.join(tmp_dir, 'mount', '__all__', f'Show {y} S01')
+            os.makedirs(d)
+            open(os.path.join(d, 'Show.S01E01.mkv'), 'w').close()
+        f = os.path.join(tmp_dir, 'tv', 'Show (2004)', 'Season 01', 'Show S01E01.mkv')
+        os.makedirs(os.path.dirname(f))
+        open(f, 'w').close()
+        sc._local_path_index = {('show', 1, 1): f}
+        ok, _kept = sc.split_uncovered_releases('show', self._matches('Show 1978 S01', 'Show 2004 S01'))
+        assert [m['id'] for m in ok] == ['Show 2004 S01']
+
+    @pytest.mark.parametrize('videos, several', [
+        ([('a.mkv', 60 << 30), ('b.mkv', 10 << 30)], True),
+        ([('a.mkv', 60 << 30), ('trailer.mkv', 90 << 20)], False),
+        ([('Film CD1.avi', 700 << 20), ('Film CD2.avi', 700 << 20)], False),
+        ([('VTS_01_1.VOB', 1 << 30), ('VTS_01_2.VOB', 1 << 30)], False),
+        ([('film.part1.rar', 1 << 30), ('film.part2.rar', 1 << 30)], False),
+        ([('Film Part 1.mkv', 9 << 30), ('Film Part 2.mkv', 9 << 30)], True),
+    ])
+    def test_several_films(self, videos, several):
+        from utils import library
+        assert library._several_films(videos) is several
+
+    def test_an_episode_titled_sample_is_not_a_sample(self, tmp_dir):
+        from utils import library
+        pack = os.path.join(tmp_dir, 'Show S01')
+        os.makedirs(pack)
+        f = os.path.join(pack, 'Show.S01E01.The.Sample.1080p.mkv')
+        open(f, 'w').close()
+        assert library._show_release_problem(pack, [((1, 1), f)], {(1, 1)}) is None
+
+    def test_another_shows_file_loose_in_a_pack_keeps_it(self, tmp_dir):
+        from utils import library
+        pack = os.path.join(tmp_dir, 'Breaking Bad Complete Series')
+        os.makedirs(pack)
+        files = [((1, 1), os.path.join(pack, 'Better Call Saul S01E01.mkv')),
+                 ((1, 2), os.path.join(pack, 'Breaking Bad S01E02.mkv'))]
+        for _k, f in files:
+            open(f, 'w').close()
+        assert 'Better Call Saul' in library._show_release_problem(pack, files, {(1, 1), (1, 2)})
+
+    @pytest.mark.parametrize('folder, name, key', [
+        ('Show.S01.1080p', 'S01E01.mkv', (1, 1)),
+        ('Season 2', 'Show.S02E12.mkv', (3, 1)),
+    ])
+    def test_removing_a_show_knows_the_category_path_of_a_release(
+            self, tmp_dir, monkeypatch, folder, name, key):
+        """The scan lists /shows/<release>; the check reads /__all__/<release>."""
+        sc = self._remove_scanner(tmp_dir, monkeypatch)
+        for cat in ('shows', '__all__'):
+            d = os.path.join(tmp_dir, 'mount', cat, folder)
+            os.makedirs(d)
+            open(os.path.join(d, name), 'w').close()
+        local = sc._local_path_index[('show', 1, 1)]
+        real = os.path.join(tmp_dir, 'Show S%02dE%02d.mkv' % key)
+        os.rename(local, real)
+        sc._path_index = {('show',) + key: os.path.join(tmp_dir, 'mount', 'shows', folder, name)}
+        sc._local_path_index = {('show',) + key: real}
+        ok, kept = sc.split_uncovered_releases('show', self._matches(folder))
+        assert (len(ok), kept) == (1, [])
+
+    def _remove_scanner(self, tmp_dir, monkeypatch):
+        """An RD mount with three releases of "Show"; all episodes local."""
+        import threading
+        from utils.library import LibraryScanner
+        root = os.path.join(tmp_dir, 'mount', '__all__')
+
+        def touch(*parts):
+            f = os.path.join(root, *parts)
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            open(f, 'w').close()
+            return f
+        a = touch('Show S01 1080p', 'Show.S01E01.mkv')
+        touch('Show Complete Series', 'Show.S01E01.mkv')        # loses to the one above
+        touch('Show Complete Series', 'The Movie.mkv')
+        touch('Show S01 720p', 'Show.S01E01.720p.mkv')
+        os.makedirs(os.path.join(root, 'Show S01 480p'))        # files not there yet
+        local = os.path.join(tmp_dir, 'local.S01E01.mkv')
+        open(local, 'w').close()
+        sc = LibraryScanner.__new__(LibraryScanner)
+        sc._path_lock, sc._alias_norms = threading.Lock(), {}
+        sc._mount_path = os.path.join(tmp_dir, 'mount')
+        sc._path_index = {('show', 1, 1): a}
+        sc._local_path_index = {('show', 1, 1): local}
+        monkeypatch.setattr(LibraryScanner, '_discover_torbox_mount', staticmethod(lambda: None))
+        return sc
+
+    @staticmethod
+    def _matches(*names, service='realdebrid'):
+        return [{'id': n, 'filename': n, 'service': service} for n in names]
+
+    def test_removing_a_show_checks_every_release_on_disk(self, tmp_dir, monkeypatch):
+        """Also one whose episodes the index took from another release."""
+        sc = self._remove_scanner(tmp_dir, monkeypatch)
+        ok, kept = sc.split_uncovered_releases('show', self._matches(
+            'Show S01 1080p', 'Show S01 720p', 'Show Complete Series', 'Show S01 480p',
+            'Show S09 gone'))
+        assert [m['id'] for m in ok] == ['Show S01 1080p', 'Show S01 720p']
+        assert 'The Movie.mkv' in kept[0]['kept_reason']
+        assert 'not all on the mount' in kept[1]['kept_reason']
+        assert 'not found on the cloud mount' in kept[2]['kept_reason']      # or not yet
+
+    def test_removing_a_show_keeps_what_it_cannot_look_into(self, tmp_dir, monkeypatch):
+        sc = self._remove_scanner(tmp_dir, monkeypatch)
+        ok, kept = sc.split_uncovered_releases(
+            'show', self._matches('Show S02', service='torbox'))        # TorBox mount down
+        assert ok == [] and 'could not be read' in kept[0]['kept_reason']
+        os.makedirs(os.path.join(tmp_dir, 'empty'))
+        sc._mount_path = os.path.join(tmp_dir, 'empty')
+        assert sc.split_uncovered_releases('show', self._matches('Show S02'))[0] == []
+
+    def test_removing_a_movie_checks_the_files(self, tmp_dir, monkeypatch):
+        sc = self._remove_scanner(tmp_dir, monkeypatch)
+        for folder, films in (('Movie 1080p', ('Movie.mkv', 'Movie 2.mkv')),
+                              ('Movie 720p', ('Movie.mkv',))):
+            os.makedirs(os.path.join(tmp_dir, 'mount', '__all__', folder))
+            for f in films:
+                with open(os.path.join(tmp_dir, 'mount', '__all__', folder, f), 'wb') as fh:
+                    fh.truncate(900)
+        names = ('Movie 1080p', 'Movie 720p', 'Movie Complete Series', 'Movie gone')
+        ok, kept = sc.split_film_releases(self._matches(*names))
+        assert [m['id'] for m in ok] == ['Movie 720p']
+        assert {m['id'] for m in kept} == {'Movie 1080p', 'Movie Complete Series', 'Movie gone'}
+        # Deleting the film altogether: an unreadable mount doesn't stop it
+        tb = self._matches('Movie x', service='torbox')
+        assert sc.split_film_releases(tb)[0] == []
+        assert sc.split_film_releases(tb, strict=False)[0] == tb
+
+    def _prefer_local_films(self, tmp_dir, monkeypatch, folder, sizes):
+        d = os.path.join(tmp_dir, 'mount', 'movies', folder)
+        os.makedirs(d)
+        for name, size in sizes.items():
+            with open(os.path.join(d, name), 'wb') as f:
+                f.truncate(size)
+        c = self._prefer_local_movie(tmp_dir, monkeypatch, folder, [
+            {'id': 'F', 'filename': folder, 'parsed_title': 'Movie', 'year': None}])
+        return c.delete_torrent.called
+
+    def test_prefer_local_movie_keeps_a_pack_of_films(self, tmp_dir, monkeypatch):
+        assert not self._prefer_local_films(
+            tmp_dir, monkeypatch, 'Movie Complete Series 1080p', {'Movie.mkv': 900})
+
+    def test_prefer_local_movie_keeps_a_folder_with_a_second_film(self, tmp_dir, monkeypatch):
+        assert not self._prefer_local_films(
+            tmp_dir, monkeypatch, 'Movie 1080p', {'Movie.mkv': 900, 'Movie 2.mkv': 800})
+
+    def test_prefer_local_movie_ignores_a_short_bonus_video(self, tmp_dir, monkeypatch):
+        assert self._prefer_local_films(
+            tmp_dir, monkeypatch, 'Movie 1080p', {'Movie.mkv': 900, 'Trailer.mkv': 20})
 
     def test_disabled_by_config(self, tmp_dir, monkeypatch):
         """LIBRARY_PREFERENCE_AUTO_ENFORCE=false disables enforcement."""
@@ -881,6 +1208,7 @@ class TestAutoEnforcement:
 
         from utils.library import _normalize_title
         norm = _normalize_title('Black Adam')
+        self._cloud_film(tmp_dir, 'Black.Adam.2022.mkv')
         preferences = {norm: 'prefer-local'}
         movie = {
             'title': 'Black Adam', 'year': 2022, 'source': 'both',

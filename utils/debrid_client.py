@@ -1149,6 +1149,24 @@ def filter_safe_torrent_deletes(matches, unsafe_episodes):
     return deletable, kept
 
 
+def split_film_packs(matches):
+    """Split a movie's title-matched torrents into ``(ok, kept)`` by name: a
+    pack of several films is never deleted on behalf of one of them, nor a
+    TV release that shares the film's title.
+    ``LibraryScanner.split_film_releases`` also looks at the files."""
+    from utils.library import _detect_tv_marker, _is_film_pack
+    ok, kept = [], []
+    for m in matches:
+        names = [n for n in (m.get('filename'), m.get('folder')) if n]
+        if any(map(_detect_tv_marker, names)):
+            kept.append(dict(m, kept_reason='a TV release with the same title'))
+        elif any(map(_is_film_pack, names)):
+            kept.append(dict(m, kept_reason='a pack of several films, not just this one'))
+        else:
+            ok.append(m)
+    return ok, kept
+
+
 def delete_torrents_multi(items):
     """Delete torrents grouped by their owning provider.
 

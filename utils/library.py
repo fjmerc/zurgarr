@@ -537,7 +537,11 @@ _EXTRAS_INCLUDED_BEFORE_RE = re.compile(
     r'(?:(?<![a-z])(?:incl|including|with|plus|w)[\s._\-]+|[+&][\s._\-]*)$', re.IGNORECASE)
 _EXTRAS_INCLUDED_AFTER_RE = re.compile(r'^[\s._\-]+included(?![a-z])', re.IGNORECASE)
 _TRAILING_YEAR_PATTERN = re.compile(r'\s+(\d{4})\s*$')
-_COMPLETE_SUFFIX_PATTERN = re.compile(r'\s+Complete\s*$', re.IGNORECASE)
+# "Show Complete", "Show The Complete Series" — but a folder named only "The
+# Complete Series" has no show name to leave behind.
+_COMPLETE_SUFFIX_PATTERN = re.compile(
+    r'(?<!^The)(?:\s+The(?=\s+Complete\s+(?:TV\s+)?Series))?'
+    r'\s+Complete(?:\s+(?:TV\s+)?Series)?\s*$', re.IGNORECASE)
 
 # Parenthesized/bracketed blocks containing quality keywords
 _QUALITY_KEYWORDS = (
@@ -607,7 +611,12 @@ def _seen_debrid_names(paths, are_files):
     as seen.  *are_files*: the paths end in a file (episodes,
     ``<release>/[Season N/]<file>``) rather than the release folder itself
     (movies)."""
-    keys = set()
+    return {_same_release_key(os.path.basename(d)) for d in _debrid_release_dirs(paths, are_files)}
+
+
+def _debrid_release_dirs(paths, are_files):
+    """The release folders behind ``_seen_debrid_names``."""
+    dirs = set()
     for p in paths:
         if not p:
             continue
@@ -617,8 +626,184 @@ def _seen_debrid_names(paths, are_files):
             if _is_release_subdir(os.path.basename(p),
                                   os.path.basename(os.path.dirname(p))):
                 p = os.path.dirname(p)          # <release>/<Season N>/<file>
-        keys.add(_same_release_key(os.path.basename(p)))
-    return keys
+        dirs.add(p)
+    return dirs
+
+
+# "sample.mkv", "Movie.2020-sample.mkv" — not an episode titled "The Sample".
+_SAMPLE_FILE_RE = re.compile(r'^sample(?![a-z])|-sample\.\w+$', re.IGNORECASE)
+# Folders whose videos may go with their release.  Exact names: "Specials"
+# hold episodes, and a title can carry a junk word ("Trailer Park Boys").
+_EXTRAS_FOLDERS = _SKIP_FOLDERS | {'extra', 'extras'}
+
+
+# Video (or what may hold some) the library never lists: no scan can say it
+# has a local copy.
+_UNLISTED_VIDEO_EXTENSIONS = {
+    '.mpg', '.mpeg', '.divx', '.xvid', '.iso', '.img', '.m2ts', '.mts', '.vob', '.rm', '.rmvb',
+    '.ogm', '.ogv', '.asf', '.3gp', '.f4v', '.m2v', '.mpe', '.tp', '.wtv', '.mk3d', '.bin',
+    '.rar', '.zip', '.7z', '.tar'}
+_SPLIT_ARCHIVE_EXT_RE = re.compile(r'\.(?:r\d\d|\d{3})')      # .r00, .001
+_SUBTITLE_ARCHIVE_RE = re.compile(r'(?:subs?|subtitles?)\.(?:zip|rar|7z)', re.IGNORECASE)
+
+
+def _release_videos(folder, sizes=False):
+    """``(relative path, size)`` of every video under a release folder,
+    kinds the library doesn't list included, outside extras folders and samples (*size* is 0 unless *sizes*) — or
+    None when any of it can't be read."""
+    folder = _mount_path_on_disk(folder)
+    errors, out = [], []
+
+    def add(rel, path):
+        try:
+            out.append((rel, os.path.getsize(path) if sizes else 0))
+        except OSError as e:
+            errors.append(e)
+
+    if os.path.isfile(folder):
+        add(os.path.basename(folder), folder)
+        return None if errors else out
+    for root, dirs, files in os.walk(folder, onerror=errors.append):
+        dirs[:] = [d for d in dirs if d.lower() not in _EXTRAS_FOLDERS]
+        for name in files:
+            ext = os.path.splitext(name)[1].lower()
+            if ((ext in MEDIA_EXTENSIONS or ext in _UNLISTED_VIDEO_EXTENSIONS
+                 or _SPLIT_ARCHIVE_EXT_RE.fullmatch(ext))
+                    and not _SAMPLE_FILE_RE.search(name)
+                    and not _SUBTITLE_ARCHIVE_RE.fullmatch(name)):
+                path = os.path.join(root, name)
+                add(os.path.relpath(path, folder), path)
+    return None if errors else out
+
+
+def _listed_paths(folder, indexed):
+    """``{path inside the release: (season, episode)}`` of the *indexed*
+    episodes under *folder*, in the mount's spelling (no '&')."""
+    root = os.path.normpath(folder).replace('&', '') + os.sep
+    paths = ((k, os.path.normpath(p).replace('&', '')) for k, p in indexed)
+    return {p[len(root):]: k for k, p in paths if p.startswith(root)}
+
+
+def _file_show_keys(name):
+    """Match keys of the show an episode file names; empty when it names
+    none ("S01E01.mkv")."""
+    title = _parse_folder_name(name)[0] or ''
+    return set() if _EPISODE_ID_PATTERN.search(title) else _title_match_keys(title)
+
+
+_CLEAR_EPISODE_RE = re.compile(r'(?<![a-z\d])S(\d{1,2})E(\d{1,3})(?!\d)', re.IGNORECASE)
+_EPISODE_TAG_RE = re.compile(r'S\d+[\s._-]*E\d+', re.IGNORECASE)
+# A number right after the tag that may be a second episode ("E01 and E02",
+# "E01+02", "E01 - 02") — not a resolution, bit depth or year.
+_MORE_AFTER_EPISODE_RE = re.compile(
+    r'[\s._+&,~-]*(?:(?:and|to)[\s._-]*)?(?:EP?[\s._-]*)?\d{1,3}(?!\d|[pik](?![a-z])|[\s._-]?bit)',
+    re.IGNORECASE)
+
+
+def _clear_episode(name):
+    """The one ``(season, episode)`` a file name plainly states, or None when
+    it states none or could mean more than one.  For deciding what may be
+    deleted, where a wrong reading loses an episode: doubt means None."""
+    if len(_EPISODE_TAG_RE.findall(name)) != 1:
+        return None
+    m = _CLEAR_EPISODE_RE.search(name)
+    if not m or _MORE_AFTER_EPISODE_RE.match(name, m.end()):
+        return None
+    return int(m[1]), int(m[2])
+
+
+def _uncovered_video(folder, videos, indexed, local):
+    """The first of a show release's *videos* that isn't plainly an episode
+    with a real local copy, or None.  *indexed*: the show's cloud episodes,
+    ``[((season, episode), debrid path)]``; *local*: every episode held
+    locally (``_local_episodes``).
+
+    Its name must state one episode (``_clear_episode``) that is local, and
+    the show must be this one: the release's own title in a folder of that
+    show, or no title at all for a file the scan listed.  Anything unclear
+    is uncovered."""
+    listed = _listed_paths(folder, indexed)
+    release = os.path.basename(os.path.normpath(folder))
+    # A "Season 2"-only folder can be numbered differently from the library
+    # (_place_season_folder): only its paths say which episode a file is.
+    renumbered = bool(_match_season_dir(release))
+    rel_title, rel_year = _parse_folder_name(release)
+    # ...also as TorBox's mount spells it, without the '&'
+    rel_keys = _title_match_keys(rel_title) | _title_match_keys(
+        _parse_folder_name(release.replace('&', ''))[0])
+    for rel, _size in videos:
+        *dirs, name = rel.split(os.sep)
+        episode = _clear_episode(name)
+        key = listed.get(rel.replace('&', ''))
+        if renumbered:
+            if episode and key in local:
+                continue
+        elif episode in local:
+            show_keys = _file_show_keys(name)
+            if key and (not show_keys or show_keys & rel_keys):
+                continue
+            if (show_keys & rel_keys and _parse_folder_name(name)[1] in (None, rel_year)
+                    and all(_match_season_dir(d) or d.lower() == 'specials'
+                            or _same_show_subdir(d, release) for d in dirs)):
+                continue
+        return rel
+    return None
+
+
+def _show_release_problem(folder, indexed, local):
+    """Why a show's cloud release must stay although every episode the scan
+    listed has a local copy, or None.  The scan skips some files (a film
+    beside the season folders), and this is the last look before a delete.
+    Arguments as for ``_uncovered_video``."""
+    videos = _release_videos(folder)
+    if videos is None:
+        return 'its folder could not be read'
+    listed = {rel for rel in _listed_paths(folder, indexed)
+              if not _SAMPLE_FILE_RE.search(os.path.basename(rel))}
+    if not videos or not listed <= {rel.replace('&', '') for rel, _size in videos}:
+        return 'its files are not all on the mount'
+    uncovered = _uncovered_video(folder, videos, indexed, local)
+    return f'it also holds "{uncovered}", which has no known local copy' if uncovered else None
+
+
+def _unseen_release_problem(folders):
+    """Why a torrent can't be checked, given ``_release_folders``' answer."""
+    if folders is None:
+        return 'its cloud mount could not be read'
+    return None if folders else 'it was not found on the cloud mount, so its files could not be checked'
+
+
+# One film in pieces: "CD1"/"CD2", a DVD's VTS_01_1.VOB..., a split archive.
+_FILM_PIECE_RE = re.compile(
+    r'(?<![a-z])cd[\s._-]?\d(?!\d)|(?<=vts_\d\d_)\d(?=\.vob$)|(?<=\.part)\d+(?=\.rar$)'
+    r'|\.(?:r\d\d|rar|\d{3})$', re.IGNORECASE)
+_FULL_LENGTH_BYTES = 500 * 1024 ** 2
+
+
+def _several_films(videos):
+    """More than one full-length video (not a feature with short extras, nor
+    one film in pieces)."""
+    films = {}
+    for rel, size in videos:
+        film = _FILM_PIECE_RE.sub('', rel).lower()
+        films[film] = films.get(film, 0) + size
+    sizes = sorted(films.values(), reverse=True)
+    return len(sizes) > 1 and sizes[1] >= min(sizes[0] / 4, _FULL_LENGTH_BYTES)
+
+
+def _movie_release_problem(folder):
+    """Why a film's cloud release must stay although the film has a local
+    copy, or None: it holds other films too.  Stricter than linking
+    (``_film_folder``): a pack's name is enough, whatever its folder shows
+    now, since the other films may not be listed yet."""
+    if _is_film_pack(os.path.basename(folder)):
+        return 'it is a pack of several films'
+    videos = _release_videos(folder, sizes=True)
+    if videos is None:
+        return 'its folder could not be read'
+    if not videos:
+        return 'its files are not all on the mount'
+    return 'it holds more than one full-length video' if _several_films(videos) else None
 
 
 def _movie_debrid_dirs(movie, blocklist=None):
@@ -641,12 +826,17 @@ def _movie_debrid_dirs(movie, blocklist=None):
 
 
 def _film_folder(path, year, title=None):
-    """False for an extras-only release, or one whose folder names another
+    """False for an extras-only release, a pack of several films (its
+    largest file may be any of them), or one whose folder names another
     year than the film's (an ``alt_path`` merged by bare title) — or, given
     *title*, another title (a fallback carried in by an alias merge)."""
     name = os.path.basename(path)
     if _is_extras_release(name):
         return False
+    if _is_film_pack(name):
+        videos = _release_videos(path, sizes=True)
+        if not videos or _several_films(videos):    # one film named like a pack is fine
+            return False
     folder_title, folder_year = _parse_folder_name(name)
     if folder_year and year and not _same_film_year(folder_year, year):
         return False
@@ -657,6 +847,10 @@ def _film_folder(path, year, title=None):
 # not the film (prefer-debrid never swaps for it).
 _MIN_SWAP_BYTES = 2 * 1024 ** 3
 
+
+# How long prefer-local leaves a cloud release it refused to delete alone
+# before reading its folder again.
+_PREFER_LOCAL_RECHECK_SECONDS = 6 * 3600
 
 # How long after the blackhole hands a download over its files are left to
 # the arr (the arr lists a blackhole item only after its next queue refresh).
@@ -2379,6 +2573,22 @@ def _debrid_only_keys(accept, path_index, local_path_index):
     return out
 
 
+def _local_episodes(accept, local_path_index):
+    """Every (season, episode) a REAL local file (not a link) covers right
+    now under the accepted titles, by the file's own name: the index is as
+    old as the last scan, lists a double episode under its first only, and
+    reads "S01E100" as episode 10.  An unreadable name covers nothing."""
+    from utils.library_dedup import parse_episode_numbers
+    out = set()
+    for (n, _s, _e), path in local_path_index.items():
+        if (_norm_accepted(n, accept) and path and not os.path.islink(path)
+                and os.path.isfile(path)):
+            name = os.path.basename(path)
+            if not re.search(r'E\d{4}', name, re.IGNORECASE):
+                out.update(parse_episode_numbers(name))
+    return out
+
+
 def _dir_has_media_name(path):
     """True when *path* holds any media-named entry, resolving or not.
 
@@ -3514,7 +3724,7 @@ def _is_sequel_tail(tail):
 # compares a grab with its alternative and has no title to exempt words by.
 _WANTED_PACK_RE = re.compile(
     r'(?<![a-z])(?:trilogy|duology|tetralogy|quadrilogy|pentalogy|hexalogy|anthology'
-    r'|collection|complete[\s._-]saga|box[\s._-]?set|\d+[\s._-]?(?:movies|films)'
+    r'|collection|complete[\s._-]saga|complete[\s._-]+(?:tv[\s._-]+)?series|box[\s._-]?set|\d+[\s._-]?(?:movies|films)'
     r'|trilogi[ae]|trilog[ií]a|trilogie|cole[cç][aã]o|colecci[oó]n|collezione|pack)(?![a-z])'
     r'|(?<![a-z\d])\d\s*in\s*1(?![a-z\d])'
     r'|(?<![a-z])(?:series|parts?|films?|movies?)[\s._-]*[1-9]\s*-\s*[1-9](?!\d)'
@@ -3546,6 +3756,38 @@ def _is_movie_pack(release_title, media_title=''):
             continue
         return True
     return False
+
+
+# "Saw Complete" — but "COMPLETE BLURAY" is one film's full disc.
+_BARE_COMPLETE_RE = re.compile(
+    r'(?<![a-z])complete(?![a-z])(?![\s._-]*(?:uhd|blu|bd|dvd|disc))', re.IGNORECASE)
+
+
+_YEAR_SPAN_RE = re.compile(r'(?<!\d)((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})(?!\d)')
+
+
+def _is_film_pack(folder_name):
+    """True when a movie's release folder names a pack of several films,
+    judged by its own words (``_is_movie_pack``) — or by a bare "Complete"
+    with no year to say which film it is."""
+    title, year = _parse_folder_name(folder_name)
+    title_words = set(_norm_for_matching(title or '').split())
+
+    def not_a_span(m):
+        # "Blade Runner 2049 - 2017", "1917 - 2019": the title's own year,
+        # then the release year
+        spaced = ' ' in m.group(0)
+        return ' ' if m[1] > m[2] or (spaced and m[1] in title_words) else m.group(0)
+    name = _YEAR_SPAN_RE.sub(not_a_span, folder_name)
+    if year and str(year) in name:
+        # after the film's year it is a label: "1940 Warner Archive Collection"
+        cut = name.rindex(str(year))
+        if not _YEAR_SPAN_RE.search(name):
+            name = name[:cut] + re.sub('collection', ' ', name[cut:], flags=re.IGNORECASE)
+    if _is_movie_pack(name, title):
+        return True
+    return (year is None and bool(_BARE_COMPLETE_RE.search(folder_name))
+            and 'complete' not in title_words)
 
 
 def _wanted_expect(media_type, season, episode, release_class=None, key=None):
@@ -4411,6 +4653,7 @@ class LibraryScanner:
         self._load_wanted_memos()
         self._alias_norms = {}     # {norm_title: set of alias norm_titles}
         self._prefer_local_refusals_logged = set()   # (norm, reason) already logged
+        self._prefer_local_kept = {}   # (norm, service, torrent id) -> when its release was refused
         try:
             self._debrid_unavailable_days = int(env_or_default('DEBRID_UNAVAILABLE_THRESHOLD_DAYS', '3'))
         except (ValueError, TypeError):
@@ -5831,6 +6074,117 @@ class LibraryScanner:
             accept = {norm} | set(self._alias_norms.get(norm, ()))
             return any(_norm_accepted(n, accept) for n, _s, _e in self._path_index)
 
+    def _release_folders(self, match, service, listings):
+        """The folders on *service*'s mount that belong to the torrent
+        *match* — [] when it has none there — or None when the mount can't be
+        read.  *listings* caches the directory reads of one request."""
+        if service == 'torbox':
+            mount = self._discover_torbox_mount()
+            roots = [mount]
+            optional = self._discover_fast_lane_mount(mount)    # may well be empty
+        else:
+            mount = self._mount_path
+            optional = None
+            every = os.path.join(mount, '__all__') if mount else ''
+            roots = [every] if os.path.isdir(every) else None
+        if not mount:
+            return None
+
+        def names(path):
+            if path not in listings:
+                try:
+                    listings[path] = os.listdir(path)
+                except OSError:
+                    listings[path] = []
+            return listings[path]
+        if roots is None:       # no "__all__": Zurg's category folders
+            roots = [d for d in (os.path.join(mount, n) for n in names(mount)) if os.path.isdir(d)]
+            if not any(names(d) for d in roots):
+                return None
+        elif not names(roots[0]):       # a mount that is down reads as empty
+            return None
+        keys = _release_keys(match)
+        return [os.path.join(d, n) for d in roots + ([optional] if optional else [])
+                for n in names(d) if _same_release_key(n) in keys]
+
+    def _other_mount_paths(self, indexed):
+        """*indexed* episodes again, at the other paths ``_release_folders``
+        finds their releases under: Zurg shows a category's release in
+        "__all__" too, and a TorBox release can be on the fast lane's mount
+        and the normal one."""
+        tb = self._discover_torbox_mount()
+        fast = self._discover_fast_lane_mount(tb)
+        out = []
+        for key, path in indexed:
+            for root, other in ((tb, fast), (fast, tb), (self._mount_path, None)):
+                if not root or not path.startswith(root + os.sep):
+                    continue
+                rel = path[len(root) + 1:]
+                if root != self._mount_path:
+                    if other:
+                        out.append((key, os.path.join(other, rel)))
+                elif os.sep in rel:
+                    out.append((key, os.path.join(root, '__all__', rel.split(os.sep, 1)[1])))
+                break
+        return out
+
+    def split_uncovered_releases(self, norm, matches):
+        """Split a show's torrents into ``(ok, kept)`` by looking into each
+        one's folder (``_show_release_problem``).  One that can't be looked
+        into is kept — also when it has no folder, since a new torrent shows
+        on the mount only after a while."""
+        with self._path_lock:
+            accept = {norm} | set(self._alias_norms.get(norm, ()))
+            indexed = [((s, e), p) for (n, s, e), p in self._path_index.items()
+                       if _norm_accepted(n, accept)]
+            local_index = dict(self._local_path_index)
+        indexed += self._other_mount_paths(indexed)
+        local = _local_episodes(accept, local_index)
+        # The show folders' years ("Show (2004)/Season 01/..."): a dated
+        # release the scan didn't list must be of one of them.
+        local_years = {_parse_folder_name(os.path.basename(d))[1]
+                       for (n, _s, _e), p in local_index.items() if p and _norm_accepted(n, accept)
+                       for d in (os.path.dirname(p), os.path.dirname(os.path.dirname(p)))}
+
+        def problem_with(folder):
+            year = _parse_folder_name(os.path.basename(folder))[1]
+            if year and year not in local_years and not _listed_paths(folder, indexed):
+                return f'it is dated {year}, unlike the local copy'
+            return _show_release_problem(folder, indexed, local)
+        listings, ok, kept = {}, [], []
+        for m in matches:
+            folders = self._release_folders(m, m.get('service'), listings)
+            problem = (_unseen_release_problem(folders)
+                       or next(filter(None, map(problem_with, folders)), None))
+            if problem:
+                kept.append(dict(m, kept_reason=problem))
+            else:
+                ok.append(m)
+        return ok, kept
+
+    def split_film_releases(self, matches, service=None, strict=True):
+        """Split a movie's torrents into ``(ok, kept)``: a release of several
+        films, by its name or its files, is never removed on behalf of one.
+        *strict* also keeps what can't be looked into; deleting the film
+        altogether doesn't.  *service*: for matches that don't name theirs."""
+        from utils.debrid_client import split_film_packs
+        candidates, kept = split_film_packs(matches)
+        listings, ok = {}, []
+        for m in candidates:
+            folders = self._release_folders(m, m.get('service') or service, listings)
+            if strict:
+                problem = (_unseen_release_problem(folders)
+                           or next(filter(None, map(_movie_release_problem, folders)), None))
+            else:
+                problem = ('it holds more than one full-length video' if any(
+                    _several_films(_release_videos(d, sizes=True) or [])
+                    for d in folders or ()) else None)
+            if problem:
+                kept.append(dict(m, kept_reason=problem))
+            else:
+                ok.append(m)
+        return ok, kept
+
     def movie_has_local_copy(self, norm, year=None):
         """``movie_local_copy_problem`` finds nothing wrong."""
         return self.movie_local_copy_problem(norm, year) is None
@@ -6331,8 +6685,12 @@ class LibraryScanner:
             if has_both and not has_debrid_only and not _debrid_only_keys(
                     {norm} | set(self._alias_norms.get(norm, ())),
                     path_index, local_path_index):
-                prefer_local_safe[norm] = (show, _seen_debrid_names(
-                    (p for (n, _s, _e), p in path_index.items() if n == norm), are_files=True))
+                indexed = [((s, e), p) for (n, s, e), p in path_index.items() if n == norm]
+                prefer_local_safe[norm] = (
+                    show, _debrid_release_dirs((p for _k, p in indexed), are_files=True),
+                    lambda d, indexed=indexed, local=_local_episodes(
+                        {norm} | set(self._alias_norms.get(norm, ())), local_path_index):
+                    _show_release_problem(d, indexed, local))
 
         for movie in movies:
             norm = _normalize_title(movie['title'])
@@ -6342,17 +6700,22 @@ class LibraryScanner:
             if (self._get_pref(norm, preferences) == 'prefer-local'
                     and movie.get('source') == 'both'
                     and self._movie_prefer_local_ok(movie, norm)):
-                prefer_local_safe[norm] = (movie, _seen_debrid_names(
-                    (movie.get('path'), movie.get('alt_path')), are_files=False))
+                prefer_local_safe[norm] = (
+                    movie, _debrid_release_dirs(
+                        (movie.get('path'), movie.get('alt_path')), are_files=False),
+                    _movie_release_problem)
 
         if prefer_local_safe:
             try:
                 from utils.debrid_client import get_debrid_client
                 client, svc = get_debrid_client()
                 if client:
-                    for norm, (item, seen) in prefer_local_safe.items():
+                    for norm, (item, release_dirs, release_problem) in prefer_local_safe.items():
                         if norm in enforced_this_scan:
                             continue
+                        seen = {}
+                        for d in release_dirs:
+                            seen.setdefault(_same_release_key(os.path.basename(d)), []).append(d)
                         year = item.get('year')
                         # Debrid filenames carry the parsed folder title.
                         # Match against the parsed norm (preserved by the
@@ -6365,12 +6728,29 @@ class LibraryScanner:
                         # covered by local copies; one added since (a new
                         # season pack not yet on the TorBox mount) may be the
                         # only copy of what it holds.  Fail closed.
-                        unseen = [m for m in matches if not (_release_keys(m) & seen)]
+                        unseen = [m for m in matches if not (_release_keys(m) & seen.keys())]
                         if unseen:
                             logger.info(
                                 f"[library] prefer-local for {item['title']}: keeping "
                                 f"{len(unseen)} debrid torrent(s) this scan didn't see")
-                        matches = [m for m in matches if _release_keys(m) & seen]
+                        covered = []
+                        for m in matches:
+                            dirs = [d for k in _release_keys(m) & seen.keys() for d in seen[k]]
+                            if not dirs:
+                                continue
+                            # A kept release isn't re-read every scan.
+                            key = (norm, svc, m['id'])
+                            if not force and time.monotonic() - self._prefer_local_kept.get(
+                                    key, -1e9) < _PREFER_LOCAL_RECHECK_SECONDS:
+                                continue
+                            problem = next(filter(None, map(release_problem, dirs)), None)
+                            if problem is None:
+                                covered.append(m)
+                                continue
+                            self._prefer_local_kept[key] = time.monotonic()
+                            logger.info("[library] prefer-local for %s: keeping %s — %s",
+                                        item['title'], m.get('filename'), problem)
+                        matches = covered
                         if matches:
                             deleted = 0
                             for m in matches:

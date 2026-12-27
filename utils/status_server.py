@@ -2947,6 +2947,9 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                     else:
                         unsafe = _sc.debrid_only_episodes(norm)
                         matches, kept = filter_safe_torrent_deletes(matches, unsafe)
+                        if matches:
+                            matches, uncovered = _sc.split_uncovered_releases(norm, matches)
+                            kept += uncovered
                 elif media_type == 'movie':
                     # Movie parity: never offer the only copy of a movie
                     # that has no local file yet.
@@ -2961,6 +2964,8 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                         kept = [dict(m, kept_reason=_movie_kept_reason(problem))
                                 for m in matches]
                         matches = []
+                    else:
+                        matches, kept = _sc.split_film_releases(matches)
 
                 self._send_json_response(200, json.dumps({
                     'status': 'found',
@@ -3065,10 +3070,13 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                 elif media_type == 'show':
                     unsafe = _sc.debrid_only_episodes(norm)
                     deletable, kept = filter_safe_torrent_deletes(fresh, unsafe)
+                    if deletable:
+                        deletable, uncovered = _sc.split_uncovered_releases(norm, deletable)
+                        kept += uncovered
                 else:
                     problem = _sc.movie_local_copy_problem(norm, year)
                     if problem is None:
-                        deletable, kept = fresh, []
+                        deletable, kept = _sc.split_film_releases(fresh)
                     else:
                         # A movie is one file: with no real local copy of it,
                         # every matching torrent may be its only copy.
@@ -3107,11 +3115,11 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                         message = ('No torrents deleted — none of them is in a fresh '
                                    'listing for this title.')
                     elif media_type == 'movie':
-                        message = ('No torrents deleted — the cloud copy may be this '
-                                   'movie\'s only copy: ' + kept[0]['kept_reason'] + '.')
+                        message = ('No torrents deleted for this movie: '
+                                   + kept[0]['kept_reason'] + '.')
                     else:
-                        message = ('No torrents deleted — every requested item is (or may '
-                                   'be) the only copy of episodes with no local file yet.')
+                        message = ('No torrents deleted — each may hold the only copy of '
+                                   'something: ' + kept[0]['kept_reason'] + '.')
                     self._send_json_response(200, json.dumps({
                         'status': 'skipped', 'deleted': 0, 'skipped': skipped,
                         'message': message,
@@ -3160,7 +3168,7 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                     result['message'] += f' ({len(failed)} failed)'
                 if skipped:
                     result['skipped'] = skipped
-                    result['message'] += f' ({len(skipped)} kept — sole cloud copy)'
+                    result['message'] += f' ({len(skipped)} kept — may hold an only copy)'
 
                 status_code = 200 if deleted > 0 else 400
                 self._send_json_response(status_code, json.dumps(result))
@@ -3237,6 +3245,15 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                                 _sc = get_scanner()
                                 accept_norms = {norm} | (_sc.aliases_for(norm) if _sc else set())
                                 matches = dclient.find_torrents_by_title(accept_norms, target_year=year)
+                                if media_type == 'movie':
+                                    from utils.debrid_client import split_film_packs
+                                    matches, packs = (
+                                        _sc.split_film_releases(matches, dservice, strict=False)
+                                        if _sc else split_film_packs(matches))
+                                    if packs:
+                                        cleanup['debrid_packs_kept'] = len(packs)
+                                        logger.info(f"[delete] Kept {len(packs)} pack(s) of several "
+                                                    f"films that match '{title}'")
                                 deleted_count = 0
                                 for m in matches:
                                     if dclient.delete_torrent(str(m['id'])):

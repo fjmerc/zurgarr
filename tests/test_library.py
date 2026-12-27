@@ -201,6 +201,20 @@ class TestParseFolderName:
         title, _ = _parse_folder_name("Show.Name.S01.Complete")
         assert title == "Show Name"
 
+    @pytest.mark.parametrize('name, expected', [
+        ("1000-lb Sisters Complete Series", ("1000 lb Sisters", None)),
+        ("Show.Name.The.Complete.Series.1080p.BluRay.x265", ("Show Name", None)),
+        ("Show Name (2010) Complete TV Series", ("Show Name", 2010)),
+        ("Show Name 2010 - The Complete Series", ("Show Name", 2010)),
+        # Nothing but the words: no show name to keep
+        ("The Complete Series", ("The Complete Series", None)),
+        ("Complete Series", ("Complete Series", None)),
+        # "Series" alone is part of a title
+        ("The Lego Series", ("The Lego Series", None)),
+    ])
+    def test_complete_series_suffix_stripped(self, name, expected):
+        assert _parse_folder_name(name) == expected
+
     def test_mid_year_extracted(self):
         title, year = _parse_folder_name("iCarly (2021) Season 2")
         assert title == "iCarly"
@@ -525,6 +539,19 @@ class TestSameShowSubdirs:
         assert eps[(2, 3)]['path'].endswith("S02E03 - You Are My Brother.mkv")
         assert eps[(2, 3)]['folder'] == os.path.basename(pack)
 
+    def test_complete_series_pack_collected(self, tmp_dir):
+        """Prod 2026-12-27: all 87 episodes of this pack were invisible."""
+        pack = os.path.join(tmp_dir, "1000-lb Sisters Complete Series")
+        self._touch(pack, "1000-lb Sisters S01", "1000-lb Sisters S01E01 Meet the Slatons.mkv")
+        self._touch(pack, "1000-lb Sisters S09", "1000-lb Sisters S09E11 Finale.mkv")
+        assert set(_collect_episodes(pack)) == {(1, 1), (9, 11)}
+
+        contents = {'files': [], 'season_files': {
+            "1000-lb Sisters S01": [("1000-lb Sisters S01E01 Meet the Slatons.mkv", 5, "/m/a.mkv")],
+            "1000-lb Sisters S09": [("1000-lb Sisters S09E11 Finale.mkv", 5, "/m/b.mkv")]}}
+        assert set(LibraryScanner._collect_episodes_from_webdav(
+            contents, "1000-lb Sisters Complete Series")) == {(1, 1), (9, 11)}
+
     def test_release_named_subdir_collected(self, tmp_dir):
         rel = os.path.join(tmp_dir, "The Penguin S01E04 1080p AMZN WEB-DL DDP5 1 H 264-FLUX[TGx]")
         self._touch(rel, "The.Penguin.S01E04.1080p.AMZN.WEB-DL.DDP5.1.H.264-FLUX",
@@ -680,6 +707,10 @@ class TestSameShowSubdirs:
         ("Amélie S01", "Amelie S01-S02 1080p", True),
         ("Trailer Park Boys (2001) S02", "Trailer Park Boys (2001) S01-S12", True),
         ("Battlestar Galactica (2004) S01", "Battlestar Galactica (1978) + (2004) Complete", False),
+        ("1000-lb Sisters S02", "1000-lb Sisters Complete Series", True),
+        ("Barry S01", "1000-lb Sisters Complete Series", False),       # another show
+        ("Doctor Who (2005) S01", "Doctor Who Complete Series", False),  # yearless release
+        ("Battlestar Galactica (2004) S01", "Battlestar Galactica (1978) + (2004) Complete Series", False),
         ("Doctor Who (2005) S01", "Doctor Who Complete", False),       # yearless release
         ("Battlestar Galactica S01", "Battlestar Galactica (1978) + (2004) Complete", False),
         ("Show S01", "Show (2019-2023) S01-S05 1080p", False),          # undated, multi-year
@@ -2521,6 +2552,55 @@ class TestCreateDebridSymlinksSkipsObfuscated:
 
         # Nothing imported into the local movie library.
         assert os.listdir(scanner._local_movies_path) == []
+
+    @pytest.mark.parametrize('folder', [
+        'Saw Complete Series 1080p', 'Saw.Complete.TV.Series.1080p', 'Saw Complete 1080p'])
+    def test_pack_of_films_is_not_linked_as_one(self, tmp_dir, monkeypatch, folder):
+        """The largest file may be any of the films."""
+        scanner = self._make_scanner(tmp_dir, monkeypatch)
+        mdir = os.path.join(tmp_dir, 'mount', folder)
+        os.makedirs(mdir)
+        for film in ('Saw.mkv', 'Saw III.mkv'):
+            open(os.path.join(mdir, film), 'w').close()
+        title, year = _parse_folder_name(folder)
+        assert title == 'Saw'
+        scanner._create_debrid_symlinks([], [
+            {'title': 'Anchor', 'year': 2020, 'source': 'local', 'path': None},
+            {'title': title, 'year': year, 'source': 'debrid', 'path': mdir, '_parsed_title': title},
+        ], {})
+        assert os.listdir(scanner._local_movies_path) == []
+
+    def test_one_film_named_like_a_pack_is_linked(self, tmp_dir, monkeypatch):
+        scanner = self._make_scanner(tmp_dir, monkeypatch)
+        mdir = os.path.join(tmp_dir, 'mount', 'Real Movie (2024) Anthology')
+        assert library._is_film_pack(os.path.basename(mdir))
+        os.makedirs(mdir)
+        open(os.path.join(mdir, 'Real Movie.mkv'), 'w').close()
+        scanner._create_debrid_symlinks([], [
+            {'title': 'Anchor', 'year': 2020, 'source': 'local', 'path': None},
+            {'title': 'Real Movie', 'year': 2024, 'source': 'debrid', 'path': mdir,
+             '_parsed_title': 'Real Movie'},
+        ], {})
+        assert os.listdir(scanner._local_movies_path)
+
+    @pytest.mark.parametrize('folder, pack', [
+        ('Saw Complete Series 1080p', True),
+        ('Saw Collection 2004-2010 1080p', True),
+        ('Saw 2004-2010 1080p', True),
+        ('The.Letter.1940.Warner.Archive.Collection.1080p.BluRay.x264', False),
+        ('Spirited.Away.2001.Studio.Ghibli.Collection.1080p', False),
+        ('Blade Runner 2049 - 2017 - 1080p', False),
+        ('1917 - 2019 - 1080p', False),
+        ('Saw_Complete_Series', True),
+        ('Saw 2004 1080p BluRay', False),
+        ('Saw.2004.COMPLETE.BLURAY-GRP', False),            # one film's full disc
+        ('Saw COMPLETE UHD BLURAY', False),
+        ('A Complete Unknown 2024 1080p', False),
+        ('A Complete Unknown', False),
+        ('The Collection 2012 1080p', False),
+    ])
+    def test_is_film_pack(self, folder, pack):
+        assert library._is_film_pack(folder) is pack
 
     def test_normal_movie_still_imported(self, tmp_dir, monkeypatch):
         """Control: a non-obfuscated movie in the same setup IS imported —

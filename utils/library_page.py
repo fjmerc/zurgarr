@@ -4503,7 +4503,7 @@ function _showDebridConfirmation(torrents, keptList, title, onConfirm, onCancel)
   if (torrents.length > 10) html += '<li style="color:var(--text3)">... and ' + (torrents.length - 10) + ' more</li>';
   html += '</ul>';
   if (keptList && keptList.length) {
-    html += '<div style="font-size:.82em;color:var(--text2);margin:6px 0 2px">' + esc(String(keptList.length)) + ' torrent(s) kept (only cloud copy of episodes not yet local):</div>';
+    html += '<div style="font-size:.82em;color:var(--text2);margin:6px 0 2px">' + esc(String(keptList.length)) + ' torrent(s) kept (may hold the only copy of something):</div>';
     html += '<ul class="confirm-list">';
     for (var k = 0; k < keptList.length && k < 5; k++) {
       html += '<li style="color:var(--text3)">' + esc(keptList[k].filename || keptList[k].id) + ' — ' + esc(keptList[k].kept_reason || '') + '</li>';
@@ -4557,8 +4557,8 @@ function _postRemoveDebrid(title, year, mediaType) {
         // Resolve the truthy 'deferred' sentinel so applyPreference()
         // saves the preference instead of discarding it.
         _showMsg(mediaType === 'movie'
-          ? 'Nothing deleted yet: the cloud copy may be this movie\'s only copy (' + (keptList[0].kept_reason || 'no real local copy found') + '). Prefer Local is saved and removes it once a real local copy is in place, when preferences are enforced.'
-          : 'Nothing deleted yet: ' + keptList.length + ' torrent(s) are the only cloud copy of episodes without a local file. Prefer Local is saved and removes them once the downloads land, when preferences are enforced.', 'info');
+          ? 'Nothing deleted yet: the cloud copy was kept (' + (keptList[0].kept_reason || 'no real local copy found') + '). Prefer Local is saved and removes it once a real local copy is in place, when preferences are enforced.'
+          : 'Nothing deleted yet: ' + keptList.length + ' torrent(s) kept (' + (keptList[0].kept_reason || 'only cloud copy of episodes without a local file') + '). Prefer Local is saved and removes them once everything in them has a local copy, when preferences are enforced.', 'info');
         return 'deferred';
       }
       var em = 'No debrid torrents found for this title.';
