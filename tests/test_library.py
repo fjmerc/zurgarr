@@ -2838,6 +2838,18 @@ class TestCreateDebridSymlinksBlocklistReleaseFolder:
         assert 'Season 3 (BluRay)' in seen
         assert os.listdir(scanner._local_tv_path) == []
 
+    def test_season_only_folder_is_blocked_by_its_shows_name(self, tmp_dir, monkeypatch):
+        """What the Block button stores for such a pack."""
+        scanner = self._make_scanner(tmp_dir, monkeypatch)
+        rel = os.path.join(tmp_dir, 'mount', 'Season 3 (BluRay)')
+        os.makedirs(rel)
+        src = os.path.join(rel, 'Some Show S03E01.mkv')
+        open(src, 'w').close()
+        self._mock_blocklist(monkeypatch, {'Some Show Season 3 (BluRay)'}, [])
+        shows, path_index = self._shows_and_index(src)
+        scanner._create_debrid_symlinks(shows, [], path_index)
+        assert os.listdir(scanner._local_tv_path) == []
+
     def test_nested_release_blocked_by_top_folder(self, tmp_dir, monkeypatch):
         """Season-pack shape: block keys on the pack's top folder, not
         the qualified season subdir."""
@@ -2869,7 +2881,7 @@ class TestCreateDebridSymlinksBlocklistReleaseFolder:
         shows, path_index = self._shows_and_index(src)
         scanner._create_debrid_symlinks(shows, [], path_index)
 
-        assert seen == ['Season 3 (BluRay)']
+        assert seen == ['Season 3 (BluRay)', 'Some Show Season 3 (BluRay)']
         link = os.path.join(scanner._local_tv_path, 'Some Show (2024)',
                             'Season 03', 'Some Show S03E01.mkv')
         assert os.path.islink(link)

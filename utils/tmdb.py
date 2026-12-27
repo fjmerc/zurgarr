@@ -1039,6 +1039,23 @@ def get_cached_episode_list(normalized_title, year=None):
     return out
 
 
+def get_cached_numbering(tmdb_id):
+    """Every cached episode of the show *tmdb_id* on TMDB's numbers, as
+    ``{'season', 'number', 'title', 'air_date'}``; ``[]`` when not cached.
+    Stale entries count: an aired episode's number and date don't change."""
+    if not tmdb_id:
+        return []
+    with _cache_lock:
+        shows = _load_cache().get('shows', {})
+    for entry in shows.values():
+        if entry.get('tmdb_id') == tmdb_id:
+            return [{'season': s.get('number'), 'number': e.get('number'),
+                     'title': e.get('title') or '', 'air_date': e.get('air_date') or ''}
+                    for s in entry.get('seasons') or [] if s.get('number')
+                    for e in s.get('episodes') or [] if e.get('number')]
+    return []
+
+
 def get_cached_tmdb_ids():
     """Return cached TMDB IDs grouped by section (no API calls).
 

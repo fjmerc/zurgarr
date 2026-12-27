@@ -1117,13 +1117,18 @@ def filter_safe_torrent_deletes(matches, unsafe_episodes):
     - season-pack claim: kept iff any unsafe episode is in a claimed season
     - no claim (whole-show / unparseable): kept iff ANY unsafe episode
       exists (fail closed)
+    - folder named only "Season 2": as no claim — its episodes may sit on
+      other numbers in the library (``library._place_season_folder``)
 
     Kept entries get a ``kept_reason`` string for the UI.
     """
+    from utils.library import _match_season_dir
     unsafe = set(unsafe_episodes)
     deletable, kept = [], []
     for m in matches:
         seasons, episodes = _torrent_episode_claim(m.get('filename', ''))
+        if _match_season_dir(m.get('folder') or ''):
+            seasons, episodes = set(), set()
         if episodes:
             blocking = episodes & unsafe
             blocking |= {u for u in unsafe if u[0] in seasons}

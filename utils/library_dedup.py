@@ -532,6 +532,13 @@ def _ep_label(ep):
     return 'S%02dE%02d' % ep
 
 
+def _renumbered_link(link, file, ep):
+    """*link* is zurgarr's own link to a pack numbered differently from
+    Sonarr: named like its target *file* but for the SxxEyy."""
+    from utils.episode_numbering import retag
+    return os.path.basename(link) == retag(file, *ep)
+
+
 def episode_file_mismatch(keep, ep, names, extra=None, years=()):
     """Why the kept copy of *ep* looks like another episode or show than
     Sonarr's, or None.  Read from the link target (an arr's rename can't
@@ -549,7 +556,8 @@ def episode_file_mismatch(keep, ep, names, extra=None, years=()):
     if not file:
         return None
     eps = parse_episode_numbers(file) or parse_episode_numbers(folder)
-    if eps and ep not in eps and not _scene_numbered(eps, ep):
+    if (eps and ep not in eps and not _scene_numbered(eps, ep)
+            and not _renumbered_link(keep, file, ep)):
         return "Sonarr's file for %s holds %s" % (_ep_label(ep), ', '.join(map(_ep_label, eps)))
     named = _named_years(keep)
     if years and named and not named & set(years):

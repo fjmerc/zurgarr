@@ -2958,6 +2958,12 @@ function _renderMovieDetail(movie, meta) {
   if (_cs) _updateCastArrows(_cs);
 }
 
+// A pack's file zurgarr couldn't match to an episode (utils/episode_numbering.py
+// UNPLACED): it is on debrid, but it isn't an episode anyone can search for.
+function _isUnplacedEp(ep) {
+  return ep.number >= 2000;
+}
+
 function _mergeShowMeta(show, meta) {
   if (!meta || !meta.seasons) return show.season_data || [];
 
@@ -2989,7 +2995,7 @@ function _mergeShowMeta(show, meta) {
     tmdbS.episodes.forEach(function(te) {
       var fe = fileEps[te.number];
       if (fe) {
-        episodes.push({number: te.number, title: te.title, air_date: te.air_date, file: fe.file, source: fe.source, quality: fe.quality, size_bytes: fe.size_bytes});
+        episodes.push({number: te.number, title: te.title, air_date: te.air_date, file: fe.file, source: fe.source, quality: fe.quality, size_bytes: fe.size_bytes, folder: fe.folder});
         delete fileEps[te.number];
       } else if (!isUnmonitored) {
         episodes.push({number: te.number, title: te.title, air_date: te.air_date, file: null, source: 'missing'});
@@ -3009,7 +3015,7 @@ function _mergeShowMeta(show, meta) {
       return;
     }
     episodes.sort(function(a, b) { return b.number - a.number; });
-    var haveCount = episodes.filter(function(e) { return e.source !== 'missing'; }).length;
+    var haveCount = episodes.filter(function(e) { return e.source !== 'missing' && !_isUnplacedEp(e); }).length;
     // For unmonitored seasons the "total" shown on the progress pill is
     // the ratio the user actually wants — i.e. have/have — so pills
     // don't scream red on seasons they've explicitly opted out of.
@@ -3082,9 +3088,11 @@ function _renderSeasonEpisodes(season, si) {
     var epNum = String(ep.number);
     if (epNum.length < 2) epNum = '0' + epNum;
     var isMissing = ep.source === 'missing';
-    var epLabel = 'S' + (season.number < 10 ? '0' : '') + season.number + 'E' + epNum;
+    var isUnplaced = _isUnplacedEp(ep);
+    var epLabel = isUnplaced ? 'unmatched file'
+      : 'S' + (season.number < 10 ? '0' : '') + season.number + 'E' + epNum;
     html += '<tr' + (isMissing ? ' class="ep-missing"' : '') + '>';
-    html += '<td class="ep-num">E' + esc(epNum) + '</td>';
+    html += '<td class="ep-num"' + (isUnplaced ? ' title="Not matched to an episode in Sonarr">?' : '>E' + esc(epNum)) + '</td>';
     html += '<td class="ep-file">';
     if (ep.title) html += '<span class="ep-title">' + esc(ep.title) + '</span>';
     if (ep.air_date) {
@@ -3161,7 +3169,7 @@ function _renderSeasonEpisodes(season, si) {
     } else if (isPending) {
       // Searching: disabled placeholder; Migrating: no button (already in-flight)
       if (!isMigrating) html += '<button class="btn btn-ghost btn-sm" disabled>\u2026</button>';
-    } else if (_downloadServices.show && _downloadServices.show !== 'overseerr') {
+    } else if (!isUnplaced && _downloadServices.show && _downloadServices.show !== 'overseerr') {
       if (ep.source === 'debrid') {
         html += '<button class="btn btn-ghost btn-sm btn-switch" aria-label="Switch ' + epLabel + ' to Local" onclick="_confirmBtn(this,function(){downloadEp(' + season.number + ',' + ep.number + ',false)})">Switch to Local</button>';
       } else if (ep.source === 'local') {
@@ -3177,7 +3185,7 @@ function _renderSeasonEpisodes(season, si) {
       var blTitle = epFolder ? 'Block this release (' + epFolder + ')' : 'Block this release';
       html += '<button class="btn btn-ghost btn-icon" title="' + escAttr(blTitle) + '" aria-label="Block ' + epLabel + '" data-folder="' + escAttr(epFolder) + '" onclick="event.stopPropagation();_blockFromBtn(this)">&#128683;</button>';
     }
-    if (_searchEnabled && _detailItem) {
+    if (_searchEnabled && _detailItem && !isUnplaced) {
       html += ' <button class="btn btn-ghost btn-sm" title="Search torrents for ' + escAttr(epLabel) + '" data-imdb="' + escAttr(_detailItem.imdb_id || '') + '" data-mtype="series" data-season="' + season.number + '" data-episode="' + ep.number + '" data-label="' + escAttr(_detailItem.title + ' ' + epLabel) + '" data-media-title="' + escAttr(_detailItem.title) + '" data-year="' + escAttr(String(_detailItem.year || '')) + '" onclick="event.stopPropagation();openSearchFromBtn(this)">&#128269;</button>';
     }
     html += '</td>';
