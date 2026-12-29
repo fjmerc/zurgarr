@@ -11,6 +11,7 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -410,6 +411,26 @@ def get_show_metadata(tmdb_id):
         })
 
     return result
+
+
+_show_countries = {}    # tmdb id -> (ISO codes, when to ask again), for this process
+_COUNTRY_RETRY = 600
+
+
+def get_show_countries(tmdb_id):
+    """ISO codes of the countries a show was made in ("US"), empty when TMDB
+    names none or can't be reached (asked again after ten minutes), or None
+    without an API key."""
+    if not _get_api_key():
+        return None
+    if not tmdb_id:
+        return ()
+    codes, retry_at = _show_countries.get(tmdb_id, ((), 0))
+    if not codes and time.monotonic() >= retry_at:
+        show = _api_get(f'/tv/{tmdb_id}') or {}
+        codes = tuple(show.get('origin_country') or ())
+        _show_countries[tmdb_id] = (codes, time.monotonic() + _COUNTRY_RETRY)
+    return codes
 
 
 def get_movie_metadata(tmdb_id):
@@ -813,6 +834,7 @@ def get_cached_posters(items):
                     'tmdb_status': entry.get('status', ''),
                     'total_episodes': aired_eps,
                     'imdb_id': entry.get('imdb_id') or '',
+                    'tmdb_id': entry.get('tmdb_id'),
                     'max_cached_season': max(season_nums) if season_nums else 0,
                     'title': entry.get('title', '') or '',
                 }
@@ -832,6 +854,7 @@ def get_cached_posters(items):
                     'tmdb_status': status,
                     'runtime': entry.get('runtime', 0),
                     'imdb_id': entry.get('imdb_id') or '',
+                    'tmdb_id': entry.get('tmdb_id'),
                     'title': entry.get('title', '') or '',
                 }
                 result[result_key] = info

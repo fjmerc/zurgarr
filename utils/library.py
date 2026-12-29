@@ -733,6 +733,8 @@ def _uncovered_video(folder, videos, indexed, local):
         _parse_folder_name(release.replace('&', ''))[0])
     for rel, _size in videos:
         *dirs, name = rel.split(os.sep)
+        if any(_loosely_same_show(d, release) for d in dirs):
+            return rel
         episode = _clear_episode(name)
         key = listed.get(rel.replace('&', ''))
         if renumbered:
@@ -1120,7 +1122,31 @@ def _title_match_keys(title):
                         [title or ''] + _AKA_SPLIT_RE.split(title or '')) if k}
 
 
-def _same_show_subdir(name, release_name):
+_NUMBERED_SEASON_RE = re.compile(r'(.+?)[\s._\-]+Season[\s._]+(\d{1,2})', re.IGNORECASE)
+_SEASON_TAIL_RE = re.compile(r'\s+Seasons?$', re.IGNORECASE)
+_PAREN_YEAR_SPAN_RE = re.compile(r'\(((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})\)')
+
+
+def _range_pack_title(release_name, title):
+    """*title* without its last word when that may be the word "Season" of
+    "Show Season S01-S10", else None.  Only a guess ("Hunting Season
+    S01-S02"): the folders or files inside must confirm it."""
+    if not title or not _MULTI_SEASON_RANGE_PATTERN.search(release_name):
+        return None
+    short = _SEASON_TAIL_RE.sub('', title)
+    return short if short != title else None
+
+
+def _numbered_season_subdir(name, release_name, keys):
+    """Whether *name* is "<show> Season NN" for a show in *keys*, NN being
+    one of the seasons the release name spans ("S01-S10")."""
+    m = _NUMBERED_SEASON_RE.fullmatch(name)
+    span = _MULTI_SEASON_RANGE_PATTERN.search(release_name)
+    return bool(m and span and _norm_for_matching(m[1]) in keys
+                and int(span[1]) <= int(m[2]) <= int(span[2]))
+
+
+def _same_show_subdir(name, release_name, strict=False):
     """Whether *name*, a subfolder of the release folder *release_name*, is
     not a Season folder but holds the same show's episodes: QxR-style packs
     repeat the show in each season folder ("Pagan Peak (2019) S02" inside
@@ -1136,7 +1162,12 @@ def _same_show_subdir(name, release_name):
     release's ("(1978) + (2004)" packs hold two shows under one title, and
     a yearless release can't vouch for a dated subfolder), and a "release"
     that is only a title — a category or show folder ("shows", a custom
-    Zurg directory named after a show), never a torrent."""
+    Zurg directory named after a show), never a torrent.
+
+    A "<show> Season NN" folder within the release's own "S01-S10" range
+    also counts when the release is named "<show> Season S01-S10", or gives
+    the run as one span of years ("(2015-2023)").  Good enough to link by,
+    not to delete by: *strict* leaves that rule out."""
     if not name or not release_name or _match_season_dir(name):
         return False
     if name.lower() in _SKIP_FOLDERS:   # junk words are checked just below
@@ -1150,6 +1181,12 @@ def _same_show_subdir(name, release_name):
     rel_keys = _title_match_keys(rel_title)
     if not rel_keys or _norm_for_matching(release_name) in rel_keys:
         return False
+    numbered = False
+    if not strict:
+        short_keys = _title_match_keys(_range_pack_title(release_name, rel_title))
+        numbered = _numbered_season_subdir(name, release_name, rel_keys | short_keys)
+        if numbered:
+            rel_keys = rel_keys | short_keys
     if not (_title_match_keys(sub_title) & rel_keys):
         return False
     if sub_year is None:
@@ -1157,8 +1194,19 @@ def _same_show_subdir(name, release_name):
         # ("(1978) + (2004)", "2019-2023") it holds.
         title_words = set(_norm_for_matching(rel_title or '').split())
         years = {y for y in _SWITCH_RAW_YEAR_RE.findall(release_name) if y not in title_words}
-        return len(years) < 2
+        if len(years) < 2:
+            return True
+        # One show's run, "(2015-2023)" — not two shows' years.
+        span = _PAREN_YEAR_SPAN_RE.search(release_name)
+        return bool(numbered and span and years == {span[1], span[2]} and span[1] < span[2])
     return sub_year == rel_year
+
+
+def _loosely_same_show(name, release_name):
+    """A subfolder only the link-only rule of ``_same_show_subdir`` accepts:
+    no file, cloud or local, may be deleted on the strength of it."""
+    return (_same_show_subdir(name, release_name)
+            and not _same_show_subdir(name, release_name, strict=True))
 
 
 def _foreign_subdir(name, files):
@@ -1223,7 +1271,9 @@ def _block_names(path, mount_target_pairs):
 def _place_season_folder(folder_name, title, year, episodes):
     """Identify a release whose folder is named only "Season 2" by its files.
 
-    Returns ``(title, year, episodes)`` — unchanged for any other folder.
+    Returns ``(title, year, episodes)`` — unchanged for any other folder,
+    except that "Show Season S01-S10" loses its "Season" when every file is
+    named "Show ...".
     The show is the one title every file name carries.  Such a pack may use
     TMDB's numbering, so with Sonarr managing shows its episodes are moved to
     Sonarr's numbers (``place_on_sonarr``); a file with no clear place keeps
@@ -1232,7 +1282,14 @@ def _place_season_folder(folder_name, title, year, episodes):
     of that name), the release stays "Season 2" and is never linked.
     """
     unchanged = (title, year, episodes)
-    if not episodes or not _match_season_dir(folder_name):
+    if not episodes:
+        return unchanged
+    short = _range_pack_title(folder_name, title)
+    if short:
+        named = {_norm_for_matching(_parse_folder_name(i.get('file') or '')[0])
+                 for i in episodes.values()}
+        return (short, year, episodes) if named == {_norm_for_matching(short)} else unchanged
+    if not _match_season_dir(folder_name):
         return unchanged
     names = {k: i.get('file') or '' for k, i in episodes.items()}
     if any(not _EPISODE_ID_PATTERN.search(n) for n in names.values()):
@@ -2194,15 +2251,36 @@ def _enrich_with_tmdb_cache(movies, shows, _shared_tmdb_cache=None):
         except Exception:
             return None
         canon_norm = _normalize_title(canonical['title'])
-        return (recheck.get(f"{canon_norm} ({yr})" if yr else canon_norm)
+        info = (recheck.get(f"{canon_norm} ({yr})" if yr else canon_norm)
                 or recheck.get(canon_norm))
+        # Asking by title can answer with another entry of that name.
+        if info and info.get('tmdb_id') and info['tmdb_id'] != canonical['tmdb_id']:
+            return None
+        return info
 
     uncached = []
     renames = []  # list of (old_norm, new_norm)
 
-    def _maybe_rename(item, info):
+    def _names_another_show(item, info, section, new_norm):
+        """Whether the canonical title is already another title's own name:
+        TMDB calls "Alone UK" just "Alone", as it does the US show."""
+        if not info.get('tmdb_id'):
+            return False
+        entries = _full_tmdb_cache.get(section) or {}
+        if section == 'shows':
+            # shows are keyed by title alone from here on, whatever the year
+            keys = [k for k in entries if _BARE_YEAR_RE.sub('', k) == new_norm]
+        else:
+            yr = item.get('year')
+            keys = [f"{new_norm} ({yr})" if yr else new_norm]
+        ids = {entries[k].get('tmdb_id') for k in keys if isinstance(entries.get(k), dict)}
+        return bool(ids - {None, info['tmdb_id']})
+
+    def _maybe_rename(item, info, section):
         """Replace item['title'] with the canonical TMDB title when it
-        differs.  Stashes the original parsed title in `_parsed_title` so
+        differs — unless that is another title's name: everything after
+        this step (cards, episode paths, Sonarr/Radarr) goes by title, and
+        would mix the two.  Stashes the original parsed title in `_parsed_title` so
         downstream code that needs to match against parsed-name-keyed state
         (debrid filenames, TMDB cache, path_index) can still find it.
         Records the (old_norm, new_norm) pair for alias bookkeeping.
@@ -2217,6 +2295,8 @@ def _enrich_with_tmdb_cache(movies, shows, _shared_tmdb_cache=None):
         new_norm = _normalize_title(canonical)
         if not old_norm or not new_norm:
             return  # never alias under an empty key — would pollute the map
+        if old_norm != new_norm and _names_another_show(item, info, section, new_norm):
+            return
         # Preserve the parsed title BEFORE overwriting so downstream lookups
         # (find_torrents_by_title, TMDB cache by parsed-folder key, etc.)
         # can still resolve the original.
@@ -2224,6 +2304,7 @@ def _enrich_with_tmdb_cache(movies, shows, _shared_tmdb_cache=None):
         item['title'] = canonical
         if old_norm == new_norm:
             return  # display changed but normalize key didn't — no alias needed
+        item['_title_tmdb_id'] = info.get('tmdb_id')
         renames.append((old_norm, new_norm))
 
     for movie in movies:
@@ -2236,7 +2317,7 @@ def _enrich_with_tmdb_cache(movies, shows, _shared_tmdb_cache=None):
             # get renamed to the canonical TMDB title and pick up posters.
             info = _resolve_canonical_info(movie, is_tv=False)
         if info:
-            _maybe_rename(movie, info)
+            _maybe_rename(movie, info, 'movies')
             movie['poster_url'] = info['poster_url'] or None
             movie['tmdb_status'] = info.get('tmdb_status') or None
             movie['imdb_id'] = _arr_imdb_id(movie) or info.get('imdb_id') or None
@@ -2267,7 +2348,7 @@ def _enrich_with_tmdb_cache(movies, shows, _shared_tmdb_cache=None):
                 better = find_show_by_season(key, show_max, yr)
                 if better and better.get('max_cached_season', 0) >= show_max:
                     info = better
-            _maybe_rename(show, info)
+            _maybe_rename(show, info, 'shows')
             show['poster_url'] = info['poster_url'] or None
             show['tmdb_status'] = info.get('tmdb_status') or None
             show['imdb_id'] = _arr_imdb_id(show) or info.get('imdb_id') or None
@@ -2936,6 +3017,7 @@ def _apply_sonarr_monitored_filter(shows, degraded=None, identity_fixes=None):
             # Marks the show as one Sonarr tracks; Wanted season recovery
             # buys nothing for a show without it.
             show['_sonarr_series_id'] = sid
+            show['_arr_tmdb_id'] = series.get('tmdbId')
         if series.get('qualityProfileId'):
             # Wanted recovery only adds releases this profile allows.
             show['_profile_id'] = series['qualityProfileId']
@@ -3842,8 +3924,50 @@ def is_wanted_wrong(target_key, info_hash):
         return False
 
 
+# Countries scene names put after a show's title for its local version.
+_COUNTRY_TAGS = {
+    'uk': 'GB', 'us': 'US', 'usa': 'US', 'au': 'AU', 'aus': 'AU', 'australia': 'AU',
+    'nz': 'NZ', 'new zealand': 'NZ', 'canada': 'CA', 'ireland': 'IE', 'india': 'IN',
+    'south africa': 'ZA', 'france': 'FR', 'germany': 'DE', 'italy': 'IT', 'spain': 'ES',
+    'netherlands': 'NL', 'belgium': 'BE', 'denmark': 'DK', 'sweden': 'SE', 'norway': 'NO',
+    'finland': 'FI', 'poland': 'PL', 'brazil': 'BR', 'mexico': 'MX', 'japan': 'JP',
+    'korea': 'KR',
+}
+# Where the title part of a TV release name ends.
+_TITLE_END_RE = re.compile(r's\d{1,2}(?:e\d+)*|seasons?|series|complete|the'
+                           r'|\d{3,4}p|4k|uhd|hdr|web|webrip|bluray|hdtv|dvdrip|repack|proper|multi')
+_SERIES_WORD_RE = re.compile(r'\b(?:complete|series)\b', re.IGNORECASE)
+
+
+def _country_tag(tail):
+    """ISO code of the country *tail* names, or None.  *tail*: a TV
+    release's tokens after the show's title ("uk s01 s02 720p"); only a
+    country directly before the season counts ("US Marshals S01" doesn't)."""
+    words = []
+    for t in tail:
+        if _TITLE_END_RE.fullmatch(t):
+            break
+        if not _ANY_YEAR_RE.fullmatch(t):
+            words.append(t)
+    return _COUNTRY_TAGS.get(' '.join(words))
+
+
+def _is_other_countrys(tail, media_title, tmdb_id=None):
+    """Whether a TV release is another country's version of the show: "Alone
+    UK" for the US "Alone", but not "Shameless UK" for the British
+    "Shameless".  The show's country is TMDB's; unknown counts as another,
+    but without a TMDB key there is nothing to go by and nothing is refused."""
+    country = _country_tag(tail)
+    if not country:
+        return False
+    from utils.tmdb import get_cached_tmdb_ids, get_show_countries
+    tmdb_id = tmdb_id or get_cached_tmdb_ids().get('shows', {}).get(_normalize_title(media_title))
+    countries = get_show_countries(tmdb_id)
+    return countries is not None and country not in countries
+
+
 def _release_matches_title(release_title, media_title, media_year=None, alt_years=(),
-                           movie=False):
+                           movie=False, tmdb_id=None):
     """True when a torrent release name plausibly belongs to *media_title*.
 
     Torrentio stream lists are keyed by IMDb id but polluted with
@@ -3864,6 +3988,9 @@ def _release_matches_title(release_title, media_title, media_year=None, alt_year
     the title ("Paranormal Activity 2", "Rocky II", "Dune Part Two")
     rejects the release whatever its year — a sequel a year later passes
     the year check.  Movie-only: anime and TV names carry bare numbers.
+    A TV release named for another country's version ("Alone UK S01" for
+    the US "Alone") is another show (``_is_other_countrys``; *tmdb_id* is the
+    wanted show's).
     """
     from utils.blackhole import parse_release_name
     raw_release = str(release_title or '')
@@ -3883,6 +4010,15 @@ def _release_matches_title(release_title, media_title, media_year=None, alt_year
         # try the whole name.
         rel_tokens = _title_tokens(re.sub(r'[._]+', ' ', raw_release), join)
         if rel_tokens[:len(media_tokens)] != media_tokens:
+            return False
+    if not movie and (_detect_tv_marker(raw_release)
+                      or _SERIES_WORD_RE.search(re.sub(r'[._]+', ' ', raw_release))):
+        # The parser keeps words of some packs' names and cuts others; read
+        # the tag on the whole name too, "U.K." as one word.
+        whole = _title_tokens(re.sub(r'[._]+', ' ', raw_release))
+        tails = [t[len(media_tokens):] for t in (rel_tokens, whole)
+                 if t[:len(media_tokens)] == media_tokens]
+        if any(_is_other_countrys(t, media, tmdb_id) for t in tails):
             return False
     if media_year is None:
         m = _BARE_YEAR_RE.search(media_raw)
@@ -4015,9 +4151,18 @@ def _find_canonical_tmdb_via_prefix(parsed_title, parsed_year, is_tv,
     return best
 
 
+def _local_is_canonical(canonical, key, year, entries):
+    """Whether the local title *key* (of *year*) is the TMDB entry
+    *canonical* a debrid title resolved to, not another one of the same
+    name.  *entries*: the TMDB cache's shows or movies.  Unknown = yes."""
+    entry = (entries.get(f"{key} ({year})") if year else None) or entries.get(key)
+    known = entry.get('tmdb_id') if isinstance(entry, dict) else None
+    return not known or known == canonical['tmdb_id']
+
+
 def _match_arr_entry(title, year, parsed_title, arr_map, arr_map_norm,
                      arr_by_tmdb, cached_tmdb, is_tv, max_season=0,
-                     _tmdb_cache=None):
+                     _tmdb_cache=None, title_tmdb_id=None):
     """Resolve a library title to an arr library entry (Sonarr/Radarr).
 
     The single implementation of the title-match cascade documented in
@@ -4026,7 +4171,9 @@ def _match_arr_entry(title, year, parsed_title, arr_map, arr_map_norm,
 
     1. Year-qualified exact match — disambiguates same-title
        different-year entries (e.g. "The Bridge" 2011 vs 2013).
-    2. Bare exact match, then fuzzy ``_norm_for_matching`` match.
+    2. Bare exact match, then fuzzy ``_norm_for_matching`` match — by id
+       instead when the display title came from a TMDB entry that isn't the
+       matched one.
     3. TMDB-cache key lookup.  The cache is keyed by the parsed-folder
        norm — callers pass ``parsed_title`` (preserved when the display
        title was upgraded to canonical) so renamed items still resolve.
@@ -4051,6 +4198,8 @@ def _match_arr_entry(title, year, parsed_title, arr_map, arr_map_norm,
             fallback; 0/None skips that sub-step.
         _tmdb_cache: pre-loaded full TMDB cache for the prefix-match
             step (avoids per-call disk reads).
+        title_tmdb_id: TMDB id of the entry the display title was taken
+            from, when enrichment renamed the item (``_title_tmdb_id``).
 
     Returns the arr info dict, or None if nothing matched.
     """
@@ -4060,6 +4209,11 @@ def _match_arr_entry(title, year, parsed_title, arr_map, arr_map_norm,
             return arr_info
     arr_info = arr_map.get(title.lower()) or arr_map_norm.get(_norm_for_matching(title))
     if arr_info:
+        # A display title taken from TMDB is only as good as its TMDB id:
+        # "Alone UK" is titled "Alone" there, but isn't the arr's "Alone".
+        if (title_tmdb_id and arr_info.get('tmdb_id')
+                and arr_info['tmdb_id'] != title_tmdb_id):
+            return arr_by_tmdb.get(title_tmdb_id)
         return arr_info
 
     parsed = parsed_title or title
@@ -4533,6 +4687,8 @@ def verify_switch_identity(local_path, debrid_path, local_root, media_type, moun
             continue
         names = [name]
         holder = os.path.basename(os.path.dirname(path))
+        if holder != name and _loosely_same_show(holder, name):
+            return False, f'"{name}" does not plainly say which show it holds'
         if holder != name and not _match_season_dir(holder):
             names.append(holder)
         if names not in candidates:
@@ -5471,7 +5627,10 @@ class LibraryScanner:
                     # title is already canonical and any alias would be a
                     # degenerate self-edge polluting alias_norms_local.
                     if (canon_key and canon_key != key
-                            and canon_key in local_movie_keys):
+                            and canon_key in local_movie_keys
+                            and _local_is_canonical(
+                                canonical, canon_key, local_movie_map[canon_key].get('year'),
+                                _full_tmdb_cache.get('movies') or {})):
                         matched_key = canon_key
                         logger.debug(
                             f"[library] TMDB prefix match (movie): debrid '{key}' "
@@ -5598,6 +5757,9 @@ class LibraryScanner:
                     item_mx = _max_episode_season(item)
                     if (canon_key and canon_key != key
                             and canon_key in local_show_map
+                            and _local_is_canonical(
+                                canonical, canon_key, local_show_map[canon_key].get('year'),
+                                _full_tmdb_cache.get('shows') or {})
                             # Symmetric guard — as in the alias hop above.
                             and not local_show_map[canon_key].get(
                                 '_ambiguous_reboot')
@@ -8015,12 +8177,14 @@ class LibraryScanner:
                     try:
                         alt_years = ((item.get('_secondary_year'),)
                                      if media_type == 'movie' else ())
+                        arr_tmdb_id = item.get('_arr_tmdb_id') or item.get('_sonarr_tmdb_id')
                         kept = [r for r in results
                                 if _release_matches_title(
                                     r.get('title') or '', media_title,
                                     media_year=item.get('year'),
                                     alt_years=alt_years,
-                                    movie=media_type == 'movie')]
+                                    movie=media_type == 'movie',
+                                    tmdb_id=arr_tmdb_id)]
                         dropped = len(results) - len(kept)
                         if dropped:
                             logger.info(
@@ -8097,7 +8261,8 @@ class LibraryScanner:
                                    if media_type == 'movie' else ()),
                         exclude_hashes={r['info_hash'] for r in results},
                         season_cls=season_cls,
-                        is_blocked=_is_blocked)
+                        is_blocked=_is_blocked,
+                        tmdb_id=item.get('_arr_tmdb_id') or item.get('_sonarr_tmdb_id'))
                     if media_type == 'movie':
                         fallback = self._drop_movie_packs(fallback, media_title,
                                                           source='Prowlarr ')
@@ -8367,7 +8532,7 @@ class LibraryScanner:
     def _prowlarr_fallback_candidates(self, media_title, media_year,
                                       media_type, season, episode,
                                       exclude_hashes=None, season_cls=None,
-                                      is_blocked=None, alt_years=()):
+                                      is_blocked=None, alt_years=(), tmdb_id=None):
         """Fetch and gate Prowlarr candidates for one wanted-recovery target.
 
         Prowlarr's aggregated search is text-keyed (not imdb-keyed), so
@@ -8419,7 +8584,8 @@ class LibraryScanner:
                 if not _release_matches_title(release, media_title,
                                               media_year=media_year,
                                               alt_years=alt_years,
-                                              movie=media_type == 'movie'):
+                                              movie=media_type == 'movie',
+                                              tmdb_id=tmdb_id):
                     continue
             except Exception:
                 continue
@@ -9930,6 +10096,7 @@ class LibraryScanner:
         # via TMDB rename).  Lets the rescan-trigger TMDB cache fallback use
         # the parsed-folder norm — TMDB cache is keyed by parsed norm.
         _symlink_parsed = {}
+        _symlink_tmdb = {}      # (kind, title): a film and a show can share a title
         failed_titles = {}        # title -> last error string
 
         # Fetch arr libraries for canonical folder names and rescan IDs.
@@ -10056,6 +10223,7 @@ class LibraryScanner:
                     radarr_map, radarr_map_norm, radarr_by_tmdb,
                     cached_tmdb_movies, is_tv=False,
                     _tmdb_cache=_tmdb_full_cache,
+                    title_tmdb_id=movie.get('_title_tmdb_id'),
                 )
                 if arr_info and arr_info['folder']:
                     movie_dir = arr_info['folder']
@@ -10166,6 +10334,7 @@ class LibraryScanner:
                     parsed_t = movie.get('_parsed_title')
                     if parsed_t and parsed_t != title:
                         _symlink_parsed[title] = parsed_t
+                        _symlink_tmdb[('movie', title)] = movie.get('_title_tmdb_id')
                 except FileExistsError:
                     pass
                 except OSError as e:
@@ -10225,6 +10394,7 @@ class LibraryScanner:
                     cached_tmdb_shows, is_tv=True,
                     max_season=_show_max_season.get(title, 0),
                     _tmdb_cache=_tmdb_full_cache,
+                    title_tmdb_id=show.get('_title_tmdb_id'),
                 )
                 if arr_info and arr_info['folder']:
                     show_dir = arr_info['folder']
@@ -10392,6 +10562,7 @@ class LibraryScanner:
                             parsed_t = show.get('_parsed_title')
                             if parsed_t and parsed_t != title:
                                 _symlink_parsed[title] = parsed_t
+                                _symlink_tmdb[('show', title)] = show.get('_title_tmdb_id')
                         except FileExistsError:
                             pass
                         except OSError as e:
@@ -10584,6 +10755,7 @@ class LibraryScanner:
                     cached_tmdb_shows, is_tv=True,
                     max_season=_show_max_season.get(title, 0),
                     _tmdb_cache=_tmdb_full_cache,
+                    title_tmdb_id=_symlink_tmdb.get(('show', title)),
                 )
                 if info and info.get('id') and info.get('client'):
                     try:
@@ -10631,6 +10803,7 @@ class LibraryScanner:
                     radarr_map, radarr_map_norm, radarr_by_tmdb,
                     cached_tmdb_movies, is_tv=False,
                     _tmdb_cache=_tmdb_full_cache,
+                    title_tmdb_id=_symlink_tmdb.get(('movie', title)),
                 )
                 if info and info.get('id') and info.get('client'):
                     try:
