@@ -28,17 +28,24 @@ class FakePlex:
         self.status = {}
         self.status_seq = {}   # rating key -> list of later media_status answers
         self.deletion_allowed = True
-        self.section_count = 1
+        self.side_libraries = {}   # section key -> its files (other libraries of the type)
+        self.samples = {}          # section key -> files, for the main libraries
         self.status_reads = []
 
     def sections(self, media_type):
-        return [(str(i), ['/plex/' + media_type]) for i in range(self.section_count)]
+        main = {'show': '2', 'movie': '1'}[media_type]
+        return [(main, ['/plex/' + media_type])] + [(k, ['/plex/' + k])
+                                                    for k in self.side_libraries]
+
+    def sample_paths(self, section, media_type, count=50):
+        return list({**self.samples, **self.side_libraries}.get(section, []))
 
     def auto_empty_trash(self):
         return self.empty_trash
 
-    def unavailable_parts(self, media_type):
+    def unavailable_parts(self, media_type, trashed_only=False):
         self.listings += 1
+        self.trashed_only = trashed_only
         return list(self.marked.get(media_type, []))
 
     def scan_path(self, section, rel_dir):
@@ -86,6 +93,8 @@ def env(tmp_path, monkeypatch):
     scheduled_tasks._plex_rescan_held.clear()
     scheduled_tasks._plex_rescan_cursor.clear()
     scheduled_tasks._plex_prune_held.clear()
+    scheduled_tasks._plex_prune_said.clear()
+    monkeypatch.setattr('utils.arr_client.get_download_service', lambda mt: (None, None))
     monkeypatch.setattr(scheduled_tasks, '_plex_prune_halted', False)
     monkeypatch.setattr(scheduled_tasks, '_tidy_halted', False)
     monkeypatch.setattr(scheduled_tasks, '_PLEX_PRUNE_HALT', str(tmp_path / 'prune_halt.json'))
@@ -366,7 +375,7 @@ def test_counts_cover_only_the_versions_rescanned(env, monkeypatch):
 
 def test_plex_unreachable_is_skipped_not_an_error(env, monkeypatch):
     class Broken(FakePlex):
-        def unavailable_parts(self, media_type):
+        def unavailable_parts(self, media_type, trashed_only=False):
             raise PlexError('GET /library/sections failed: refused')
     _use(monkeypatch, Broken({}))
     assert scheduled_tasks.plex_unavailable_rescan()['status'] == 'skipped'
@@ -439,7 +448,7 @@ def test_registered_with_scheduler(monkeypatch):
                         lambda name, *a, **k: names.append(name))
     monkeypatch.setattr(scheduler, 'get_status', lambda: {})
     scheduled_tasks.register_all()
-    assert 'plex_unavailable_rescan' in names
+    assert 'plex_unavailable_rescan' in names and 'plex_upgrade_cleanup' in names
 
 
 # --- Superseded versions: Plex's leftovers after an upgrade -------------
@@ -612,7 +621,7 @@ def test_unreadable_deletion_setting_keeps_all_but_still_rescans(env, monkeypatc
 
 
 def test_keeps_version_marked_too_recently(env, monkeypatch):
-    """Plex marked it moments ago — wait a day before believing it."""
+    """Plex marked it moments ago and no arr confirms — wait a day."""
     import time as _t
     _link(env, NEW)
     plex = _ghost_plex()
@@ -696,10 +705,11 @@ def test_item_with_a_pending_tidy_follow_up_is_left_to_the_tidy(env, monkeypatch
     assert plex.deleted == []
 
 
-def test_nothing_removed_with_more_than_one_plex_library_of_the_type(env, monkeypatch):
+def test_nothing_removed_when_two_plex_libraries_look_like_this_one(env, monkeypatch):
     _link(env, NEW)
     plex = _ghost_plex()
-    plex.section_count = 2
+    plex.side_libraries = {'7': [NEW]}   # both look like this one
+    plex.samples = {'2': [NEW]}
     _use(monkeypatch, plex)
     scheduled_tasks.plex_unavailable_rescan()
     assert plex.deleted == []
@@ -769,3 +779,397 @@ def test_plex_failing_on_the_libraries_list_skips_the_type_not_the_run(env, monk
     _use(monkeypatch, plex)
     out = scheduled_tasks.plex_unavailable_rescan()
     assert out['status'] == 'success' and plex.scans == [('2', SEASON)]
+
+
+# --- The quick clean-up: Sonarr/Radarr's word instead of a day's wait -----
+
+HOUR = 3600
+
+
+class FakeArr:
+    """Sonarr or Radarr tracking *files* (paths relative to the library)."""
+
+    def __init__(self, files, down=False, root='/data/media/x'):
+        self.files, self.down, self.root, self.asked = files, down, root, 0
+
+    def _folders(self):
+        return sorted({f.split('/')[0] for f in self.files})
+
+    def _answer(self, value):
+        self.asked += 1
+        if self.down:
+            from utils.arr_client import ArrUnavailable
+            raise ArrUnavailable('no answer')
+        return value
+
+    def get_all_series(self, strict=False):
+        assert strict
+        return self._answer([{'id': i, 'path': f'{self.root}/{d}'}
+                             for i, d in enumerate(self._folders())])
+
+    def get_episode_files(self, series_id, strict=False):
+        assert strict
+        folder = self._folders()[series_id]
+        return self._answer([{'path': f'{self.root}/{f}'} for f in self.files
+                             if f.startswith(folder + '/')])
+
+    def get_all_movies(self, strict=False):
+        assert strict
+        return self._answer([{'id': i, 'path': f'{self.root}/{f.split("/")[0]}', 'hasFile': True,
+                              'movieFile': {'path': f'{self.root}/{f}'}}
+                             for i, f in enumerate(self.files)])
+
+
+def _arr(monkeypatch, files, svc=None, **kw):
+    arr = FakeArr(files, **kw)
+    monkeypatch.setattr('utils.arr_client.get_download_service', lambda mt: (
+        arr, svc or ('sonarr' if mt == 'show' else 'radarr')))
+    return arr
+
+
+def _fresh_ghost(age=20 * 60, **kw):
+    import time as _t
+    plex = _ghost_plex(**kw)
+    plex.marked['show'] = [_part(OLD, rk='5', mid='50', deleted_at=int(_t.time() - age))]
+    return plex
+
+
+def test_quick_clean_up_acts_on_sonarrs_word(env, monkeypatch):
+    _link(env, NEW)
+    _arr(monkeypatch, [NEW])
+    plex = _use(monkeypatch, _fresh_ghost())
+    out = scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [('5', '50')]
+    assert out['items'] == 1 and plex.trashed_only and plex.scans == []
+    assert not scheduled_tasks._plex_prune_lock.locked()
+
+
+def test_quick_clean_up_covers_movies(env, monkeypatch):
+    import time as _t
+    old, new = 'Heat (1995)/Heat 720p.mkv', 'Heat (1995)/Heat 1080p.mkv'
+    _link(env, new, kind='movies')
+    _arr(monkeypatch, [new])
+    plex = FakePlex({'movie': [_part(old, section='1', rk='9', mid='90',
+                                     deleted_at=int(_t.time() - HOUR))]})
+    plex.status = {'9': [MediaRef('90', [old], False), MediaRef('91', [new], True)]}
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [('9', '90')]
+
+
+@pytest.mark.parametrize('files, kw', [
+    ([OLD], {}),                       # the arr still points at the missing file
+    ([OLD, NEW], {}),                  # it tracks both
+    ([], {}),                          # it doesn't know the show
+    ([NEW], {'down': True}),
+    ([NEW], {'svc': 'overseerr'}),
+    ([NEW.replace('PiA', 'other')], {}),   # its current file isn't the one that plays
+])
+def test_without_the_arrs_word_a_fresh_mark_waits_a_day(env, monkeypatch, files, kw):
+    _link(env, NEW)
+    _arr(monkeypatch, files, **kw)
+    plex = _use(monkeypatch, _fresh_ghost())
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == []
+    plex.marked['show'] = [_part(OLD, rk='5', mid='50')]   # marked long ago
+    scheduled_tasks._plex_prune_held.clear()
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [('5', '50')]
+
+
+def test_radarr_still_on_the_old_file_confirms_nothing(env, monkeypatch):
+    import time as _t
+    old, new = 'Heat (1995)/Heat 720p.mkv', 'Heat (1995)/Heat 1080p.mkv'
+    _link(env, new, kind='movies')
+    _arr(monkeypatch, [old])
+    plex = FakePlex({'movie': [_part(old, section='1', rk='9', mid='90',
+                                     deleted_at=int(_t.time() - HOUR))]})
+    plex.status = {'9': [MediaRef('90', [old], False), MediaRef('91', [new], True)]}
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == []
+
+
+def test_arr_confirms_only_within_one_title_folder(env, monkeypatch):
+    from utils import library_dedup
+    _arr(monkeypatch, [NEW])
+    files = scheduled_tasks._ArrFiles(library_dedup)
+    assert files.confirm('show', [NEW], [OLD])
+    assert not files.confirm('show', [NEW], [OLD.replace('Fallout', 'Silo')])
+    assert not files.confirm('show', [], [OLD])
+
+
+def _reads(monkeypatch, plex, minutes):
+    """Item reads per run of the quick task, at *minutes* after now."""
+    import time as _t
+    base, wall, out = _t.monotonic(), _t.time(), []
+    for m in minutes:
+        monkeypatch.setattr(scheduled_tasks.time, 'monotonic', lambda m=m: base + m * 60)
+        monkeypatch.setattr(scheduled_tasks.time, 'time', lambda m=m: wall + m * 60)
+        before = len(plex.status_reads)
+        scheduled_tasks.plex_upgrade_cleanup()
+        out.append(len(plex.status_reads) - before)
+    return out
+
+
+def test_item_without_a_replacement_is_read_less_and_less(env, monkeypatch):
+    plex = _use(monkeypatch, _fresh_ghost(other=False))   # marked 20 min ago
+    assert _reads(monkeypatch, plex, [0, 10, 20, 40, 50, 60, 90, 101]) == [1, 1, 1, 1, 0, 0, 0, 1]
+    day = 24 * 60
+    assert _reads(monkeypatch, plex, [day, day + 70, day + 170, day + 181]) == [1, 0, 0, 1]
+
+
+def test_refused_removal_is_reported_and_not_retried_at_once(env, monkeypatch):
+    _link(env, NEW)
+    plex = _use(monkeypatch, _ghost_plex())
+    tries = []
+
+    def refuse(rk, mid):
+        tries.append(mid)
+        raise PlexError('no')
+    plex.delete_media = refuse
+    out = scheduled_tasks.plex_upgrade_cleanup()
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert tries == ['50'] and 'refused to remove 1' in out['message']
+
+
+def test_newest_marks_come_first(env, monkeypatch):
+    """Out of time on the leftovers must not keep a recent upgrade waiting."""
+    import time as _t
+    _link(env, NEW)
+    _arr(monkeypatch, [NEW])
+    plex = _fresh_ghost()
+    dead = [_part(OLD.replace('E02', f'E{i}'), rk=str(i), mid=str(i),
+                  deleted_at=int(_t.time() - 2 * HOUR)) for i in range(10, 15)]
+    plex.marked['show'] = dead + plex.marked['show']
+    _use(monkeypatch, plex)
+    _out_of_time_on(monkeypatch, {2})
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [('5', '50')]
+
+
+def test_rescan_goes_on_while_the_other_clean_up_runs(env, monkeypatch):
+    _link(env, NEW)
+    _link(env, EP1)
+    plex = _ghost_plex()
+    plex.marked['show'].append(_part(EP1, rk='1'))
+    _use(monkeypatch, plex)
+    with scheduled_tasks._plex_prune_lock:
+        out = scheduled_tasks.plex_unavailable_rescan()
+    assert plex.deleted == [] and plex.scans == [('2', SEASON)]
+    assert 'still running' in out['message']
+
+
+@pytest.mark.parametrize('deleted_at', [None, 1])   # 20 minutes ago; long ago
+def test_upgrade_that_moved_the_file_is_cleaned_on_sonarrs_word(env, monkeypatch, deleted_at):
+    """Sonarr put the better copy beside the season folder, not in it."""
+    moved = 'Fallout (2024)/Fallout - S01E02 - WEBDL-PiA.mkv'
+    _link(env, moved)
+    _arr(monkeypatch, [moved])
+    plex = _fresh_ghost()
+    if deleted_at:
+        plex.marked['show'] = [_part(OLD, rk='5', mid='50', deleted_at=deleted_at)]
+    plex.status['5'][1] = MediaRef('51', [moved], True)
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [('5', '50')]
+
+
+def test_one_show_sonarr_cannot_answer_for_costs_only_itself(env, monkeypatch):
+    import time as _t
+    old2, new2 = OLD.replace('Fallout', 'Silo'), NEW.replace('Fallout', 'Silo')
+    _link(env, NEW)
+    _link(env, new2)
+    arr = _arr(monkeypatch, [NEW, new2])
+    real = arr.get_episode_files
+
+    def files(series_id, strict=False):
+        if series_id == 1:   # Silo
+            raise RuntimeError('500')
+        return real(series_id, strict=strict)
+    arr.get_episode_files = files
+    plex = _fresh_ghost()
+    plex.marked['show'].append(_part(old2, rk='6', mid='60', deleted_at=int(_t.time() - 700)))
+    plex.status['6'] = [MediaRef('60', [old2], False), MediaRef('61', [new2], True)]
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [('5', '50')]
+
+
+def test_two_series_in_one_folder_name_confirm_nothing(env, monkeypatch):
+    _link(env, NEW)
+    arr = _arr(monkeypatch, [NEW])
+    twice = arr.get_all_series(strict=True) * 2
+    arr.get_all_series = lambda strict=False: twice
+    plex = _use(monkeypatch, _fresh_ghost())
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == []
+
+
+@pytest.mark.parametrize('age', [60, -HOUR])   # just marked; clocks disagree
+def test_a_mark_minutes_old_is_left_to_settle(env, monkeypatch, age):
+    _link(env, NEW)
+    arr = _arr(monkeypatch, [NEW])
+    plex = _use(monkeypatch, _fresh_ghost(age=age))
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [] and arr.asked == 0
+
+
+def test_outage_is_never_an_upgrade(env, monkeypatch):
+    """The debrid file behind the link is gone, but the link is there."""
+    _link(env, NEW)
+    _link(env, OLD, playable=False)
+    _arr(monkeypatch, [NEW])
+    plex = _use(monkeypatch, _fresh_ghost())
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == []
+
+
+def test_replacement_plex_has_not_added_yet_is_not_held(env, monkeypatch):
+    """The check may run between Plex marking the old file and adding the
+    new one: the next run looks again."""
+    _link(env, NEW)
+    _arr(monkeypatch, [NEW])
+    plex = _use(monkeypatch, _fresh_ghost(other=False))
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == []
+    plex.status['5'].append(MediaRef('51', [NEW], True))
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [('5', '50')]
+
+
+def test_fresh_mark_is_looked_at_though_the_item_is_held(env, monkeypatch):
+    """An item long without a playable file gets one, then an upgrade."""
+    import time as _t
+    plex = _use(monkeypatch, _ghost_plex(other=False))
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert '5' in scheduled_tasks._plex_prune_held
+    mid = 'Fallout (2024)/Season 01/Fallout - S01E02 - HDTV.mkv'
+    _link(env, NEW)
+    _arr(monkeypatch, [NEW])
+    plex.marked['show'].append(_part(mid, rk='5', mid='52', deleted_at=int(_t.time() - HOUR)))
+    plex.status['5'] += [MediaRef('52', [mid], False), MediaRef('51', [NEW], True)]
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert sorted(plex.deleted) == [('5', '50'), ('5', '52')]
+
+
+def test_arr_that_is_down_is_asked_once_per_run(env, monkeypatch):
+    import time as _t
+    old2, new2 = OLD.replace('Fallout', 'Silo'), NEW.replace('Fallout', 'Silo')
+    _link(env, NEW)
+    _link(env, new2)
+    arr = _arr(monkeypatch, [NEW, new2], down=True)
+    plex = _fresh_ghost()
+    plex.marked['show'].append(_part(old2, rk='6', mid='60', deleted_at=int(_t.time() - HOUR)))
+    plex.status['6'] = [MediaRef('60', [old2], False), MediaRef('61', [new2], True)]
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [] and arr.asked == 1
+
+
+def test_a_side_library_does_not_stop_the_clean_up(env, monkeypatch):
+    """A second movie library of home videos kept every film's trash can."""
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.side_libraries = {'6': ['Home Video.mp4']}
+    plex.samples = {'2': [NEW]}
+    plex.marked['show'].append(_part(OLD, section='6', rk='8', mid='80'))   # not ours
+    plex.status['8'] = [MediaRef('80', [OLD], False), MediaRef('81', [NEW], True)]
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [('5', '50')]
+
+
+def test_main_library_with_two_folders_is_not_swapped_for_its_mirror(env, monkeypatch):
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.side_libraries = {'6': [NEW]}
+    plex.side_libraries['6'] += ['Elsewhere/a.mkv', 'Elsewhere/b.mkv']   # its other folder
+    plex.samples = {'2': [NEW]}
+    plex.sections = lambda mt: [('6', ['/plex/a', '/plex/b']), ('2', ['/plex/mirror'])]
+    _use(monkeypatch, plex)
+    out = scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [] and "can't tell" in out['message']
+
+
+def test_nothing_removed_when_no_library_looks_like_this_one(env, monkeypatch):
+    _link(env, NEW)
+    plex = _ghost_plex()
+    plex.side_libraries = {'6': ['Home Video.mp4']}
+    plex.samples = {'2': [NEW, 'Elsewhere (2020)/a.mkv']}   # half of them unknown here
+    _use(monkeypatch, plex)
+    scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == []
+
+
+@pytest.mark.parametrize('case', ['off', 'no plex', 'empties trash', 'no mount', 'plex down',
+                                  'deletion off', 'halted', 'already running'])
+def test_quick_clean_up_gates(env, monkeypatch, case):
+    _link(env, NEW)
+    _arr(monkeypatch, [NEW])
+    plex = _fresh_ghost(empty_trash=case == 'empties trash')
+    _use(monkeypatch, None if case == 'no plex' else plex)
+    if case == 'off':
+        monkeypatch.setenv('PLEX_REFRESH', 'false')
+    elif case == 'no mount':
+        monkeypatch.setattr('utils.library_dedup.target_mount_pairs', lambda: [])
+    elif case == 'plex down':
+        def down(media_type, trashed_only=False):
+            raise PlexError('down')
+        plex.unavailable_parts = down
+    elif case == 'deletion off':
+        plex.deletion_allowed = False
+    elif case == 'halted':
+        (env / 'prune_halt.json').write_text('{}')
+    if case == 'already running':
+        with scheduled_tasks._plex_prune_lock:
+            out = scheduled_tasks.plex_upgrade_cleanup()
+    else:
+        out = scheduled_tasks.plex_upgrade_cleanup()
+    assert plex.deleted == [] and out['status'] in ('skipped', 'disabled')
+
+
+def test_nothing_marked_asks_nothing_more(env, monkeypatch):
+    arr = _arr(monkeypatch, [NEW])
+    plex = _use(monkeypatch, FakePlex({}))
+    plex.auto_empty_trash = None   # calling it would raise
+    assert scheduled_tasks.plex_upgrade_cleanup()['status'] == 'success'
+    assert arr.asked == 0
+
+
+def test_plex_filter_and_samples(monkeypatch):
+    """The request asks Plex for trashed items, and an answer that ignored
+    the filter is still checked; samples leave marked files out."""
+    from utils.plex_versions import PlexLibrary
+    asked = []
+    items = [{'ratingKey': 1, 'Media': [
+        {'id': 10, 'deletedAt': 5, 'Part': [{'file': '/p/A/old.mkv'}]},
+        {'id': 11, 'Part': [{'file': '/p/A/new.mkv'}]}]}]
+
+    def request(self, method, path, params=None):
+        if path == '/library/sections':
+            return {'MediaContainer': {'Directory': [
+                {'key': 1, 'type': 'movie', 'Location': [{'path': '/p'}]}]}}
+        asked.append(params)
+        return {'MediaContainer': {'Metadata': items, 'totalSize': 1}}
+    monkeypatch.setattr(PlexLibrary, '_request', request)
+    plex = PlexLibrary('http://plex', 't')
+    assert [p.rel_path for p in plex.unavailable_parts('movie', trashed_only=True)] == ['A/old.mkv']
+    assert asked[-1]['trash'] == 1 and asked[-1]['type'] == 1
+    plex.unavailable_parts('movie')
+    assert 'trash' not in asked[-1]
+    assert plex.sample_paths('1', 'movie') == ['A/new.mkv']
+
+
+@pytest.mark.parametrize('total, starts', [(6000, [0, 1200, 2400, 3600, 4800]), (30, [0, 10, 20]),
+                                           (0, [0])])
+def test_sample_is_spread_over_the_library(monkeypatch, total, starts):
+    from utils.plex_versions import PlexLibrary
+    asked = []
+
+    def request(self, method, path, params=None):
+        asked.append(params['X-Plex-Container-Start'])
+        return {'MediaContainer': {'Metadata': [], 'totalSize': total}}
+    monkeypatch.setattr(PlexLibrary, '_request', request)
+    PlexLibrary('http://plex', 't').sample_paths('1', 'show')
+    assert asked == starts

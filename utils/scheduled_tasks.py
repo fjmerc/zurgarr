@@ -1188,10 +1188,18 @@ _PLEX_RESCAN_BUDGET = 600        # seconds of file checks per run, per media typ
 _PLEX_RESCAN_HOLD = 24 * 3600    # a folder whose marks didn't clear twice waits this long
 _PLEX_RESCAN_STRIKES = 2         # runs in a row a folder may fail to clear before it waits
 _PLEX_PRUNE_MAX = 200            # superseded Plex versions removed per run
-_PLEX_PRUNE_MIN_AGE = 24 * 3600  # a version must be marked unavailable this long first
+_PLEX_PRUNE_INTERVAL = 600       # how often superseded versions are looked for
+_PLEX_PRUNE_SETTLE = 600         # marked this long, when Sonarr/Radarr confirm the replacement
+_PLEX_PRUNE_MIN_AGE = 24 * 3600  # marked this long, when they can't
+_PLEX_PRUNE_FRESH = 3600         # until marked this long an item is looked at every run
+_PLEX_PRUNE_HOLD = 3600          # then one that couldn't be cleaned waits this long
+_PLEX_PRUNE_OLD_HOLD = 3 * 3600  # ... and this long once marked for _PLEX_PRUNE_MIN_AGE
+_PLEX_PRUNE_BUDGET = 480         # seconds per run, per media type (less than the interval)
 _PLEX_PRUNE_HALT = '/config/plex_cleanup_halted.json'
 _plex_prune_halted = False       # also stopped when the halt file couldn't be written
-_plex_prune_held = {}            # rating key -> monotonic time until it's looked at again
+_plex_prune_held = {}            # rating key -> (monotonic time to look again, its newest mark)
+_plex_prune_lock = threading.Lock()   # two tasks run the clean-up; one at a time
+_plex_prune_said = set()         # standing conditions already logged, so they're said once
 _plex_rescan_held = {}           # (section, rel_dir) -> [runs it didn't clear, held until]
 _plex_rescan_cursor = {}         # media type -> folder key the last run's budget stopped at
 _DUPLICATE_TIDY_MAX_RETRIES = 5
@@ -1445,6 +1453,7 @@ def plex_unavailable_rescan():
     First, versions an upgrade left behind are removed (see
     ``_prune_superseded_versions``): their file was replaced, so no rescan
     can bring them back and they would keep the trash can on the poster.
+    ``plex_upgrade_cleanup`` does that part every few minutes too.
 
     Gated by ``PLEX_REFRESH`` (read on every run) plus a Plex address and
     token.
@@ -1482,7 +1491,61 @@ def plex_unavailable_rescan():
                            "is off")
     if pruned['blocked']:
         out['message'] += f"; superseded-version clean-up skipped — {pruned['blocked']}"
+    out['message'] += _prune_problems(pruned)
     return out
+
+
+def _prune_problems(pruned):
+    """What a clean-up couldn't do, for the task message ('' when nothing)."""
+    text = ''
+    if pruned['failed']:
+        text += f"; Plex refused to remove {pruned['failed']} old version(s)"
+    for media_type in pruned['unknown']:
+        text += f"; can't tell which Plex {media_type} library holds the local library"
+    return text
+
+
+def plex_upgrade_cleanup():
+    """Clear the red trash can an upgrade leaves on a Plex poster.
+
+    The frequent half of ``plex_unavailable_rescan``: only
+    ``_prune_superseded_versions``, on the entries Plex lists as trashed (a
+    quick request, unlike the rescan's walk through the whole library).
+    Same gates as the rescan.
+    """
+    if str(os.environ.get('PLEX_REFRESH', '')).lower() != 'true':
+        return {'status': 'disabled', 'message': 'PLEX_REFRESH is off'}
+    from utils import library_dedup
+    from utils.plex_versions import PlexError, PlexLibrary
+
+    plex = PlexLibrary.from_env()
+    if plex is None:
+        return {'status': 'skipped', 'message': 'Plex address/token not set'}
+    try:
+        marked = _marked_parts(plex, trashed_only=True)
+        if not any(parts for _root, parts in marked.values()):
+            return {'status': 'success', 'message': 'No old versions to remove'}
+        if plex.auto_empty_trash():
+            return {'status': 'skipped', 'message': "Plex's empty-trash-after-every-scan is on"}
+        pairs = _readable_mount_pairs(library_dedup)
+        if not pairs:
+            return {'status': 'skipped', 'message': 'No debrid mount readable'}
+        pruned = _prune_superseded_versions(plex, marked, pairs, library_dedup)
+    except PlexError as e:
+        logger.info("[plex] Upgrade clean-up skipped — Plex request failed: %s", e)
+        return {'status': 'skipped', 'message': f'Plex request failed: {e}'}
+    if pruned['blocked']:
+        return {'status': 'skipped', 'message': f"Clean-up skipped — {pruned['blocked']}",
+                'items': pruned['removed']}
+    if pruned['deletion_disabled']:
+        return {'status': 'skipped', 'message': "Old versions kept — Plex's \"Allow media "
+                                                "deletion\" is off"}
+    if not pruned['removed']:
+        return {'status': 'success',
+                'message': 'No old versions removed' + _prune_problems(pruned)}
+    return {'status': 'success', 'items': pruned['removed'],
+            'message': f"Removed {pruned['removed']} old version(s) whose file was replaced"
+                       + _prune_problems(pruned)}
 
 
 def _rescan_marked(plex, marked, pairs, library_dedup):
@@ -1627,21 +1690,123 @@ def _tidy_pending_rating_keys():
     return keys
 
 
-def _same_folder_player(status, gone_rels, marked_ids, root, pairs, library_dedup):
-    """A version of the item, other than the marked ones, that Plex sees,
-    zurgarr can play, and that sits in the gone version's folder — what an
-    upgrade leaves.  None when there is no such version."""
-    folders = {os.path.dirname(r) for r in gone_rels}
-    for m in status:
-        if (m.media_id in marked_ids or not m.exists or not m.rel_paths
-                or not {os.path.dirname(r) for r in m.rel_paths} & folders):
-            continue
-        if all(_plays_now(_library_file(root, r), pairs, library_dedup) for r in m.rel_paths):
-            return m
-    return None
+def _players(status, marked_ids, root, pairs, library_dedup):
+    """The item's versions, other than the marked ones, that Plex sees and
+    zurgarr can play."""
+    return [m for m in status
+            if m.media_id not in marked_ids and m.exists and m.rel_paths
+            and all(_plays_now(_library_file(root, r), pairs, library_dedup)
+                    for r in m.rel_paths)]
+
+
+def _same_folder(version, gone_rels):
+    """True when *version* has a file in the missing version's folder."""
+    return bool({os.path.dirname(r) for r in version.rel_paths}
+                & {os.path.dirname(r) for r in gone_rels})
+
+
+class _ArrFiles:
+    """The files Sonarr/Radarr track now, as paths relative to the library
+    root.  Each list is asked for at most once per clean-up run, a failed
+    one included — a new run asks again."""
+
+    def __init__(self, library_dedup):
+        self._dedup = library_dedup
+        self._entries = {}   # media type -> (client, series/movie list) or None
+        self._files = {}     # (media type, folder) -> {rel paths} or None
+        self._failures = 0
+
+    def confirm(self, media_type, keep_rels, gone_rels):
+        """True when the arr tracks every path in *keep_rels* and none in
+        *gone_rels*: its own word that one replaced the other.  False when
+        it says otherwise, doesn't answer, or has no single entry for the
+        folder."""
+        folders = {r.split('/')[0] for r in list(keep_rels) + list(gone_rels)}
+        if len(folders) != 1 or not keep_rels:
+            return False
+        tracked = self._tracked(media_type, folders.pop())
+        return (tracked is not None and set(keep_rels) <= tracked
+                and not set(gone_rels) & tracked)
+
+    def _tracked(self, media_type, folder):
+        key = (media_type, folder)
+        if key not in self._files:
+            try:
+                self._files[key] = self._ask(media_type, folder)
+            except Exception as e:
+                logger.info("[plex] Could not confirm the current file in %r — %s", folder, e)
+                self._files[key] = None
+                self._failures += 1
+                if self._failures >= 3:   # not one odd title: stop waiting on it this run
+                    self._entries[media_type] = None
+        return self._files[key]
+
+    def _ask(self, media_type, folder):
+        if media_type not in self._entries:
+            self._entries[media_type] = None   # a failure below isn't asked again
+            from utils.arr_client import get_download_service
+            client, svc = get_download_service(media_type)
+            if not client or svc not in ('sonarr', 'radarr'):
+                return None
+            entries = (client.get_all_series(strict=True) if media_type == 'show'
+                       else client.get_all_movies(strict=True))
+            self._entries[media_type] = (client, entries or [])
+        if self._entries[media_type] is None:
+            return None
+        client, entries = self._entries[media_type]
+        own = [e for e in entries if self._dedup.arr_folder_name(e.get('path')) == folder]
+        if len(own) != 1:
+            return None
+        if media_type == 'show':
+            paths = [f.get('path') for f in
+                     client.get_episode_files(own[0]['id'], strict=True) or []]
+            return {self._dedup._local_path(p, own[0]['path'], folder)
+                    for p in paths if p} - {None}
+        return {self._dedup.radarr_tracked(own[0], folder)} - {None}
+
+
+def _library_section(plex, media_type, root):
+    """Key of the Plex library holding the local library *root*, or None
+    when that can't be told.  With several libraries of a type it is the
+    only one whose files are nearly all found under *root* (a side library,
+    or a 4K one with other files, isn't)."""
+    sections = plex.sections(media_type)
+    if len(sections) == 1:
+        return sections[0][0]
+    found = []
+    for key, roots in sections:
+        rels = plex.sample_paths(key, media_type)
+        here = sum(1 for r in rels if _path_present(root, r))
+        # Of a library with several folders only one may be this one's.
+        if rels and here >= (0.9 if len(roots) == 1 else 0.1) * len(rels):
+            found.append(key if len(roots) == 1 else None)   # several folders: can't be used
+    return found[0] if len(found) == 1 else None
+
+
+def _prune_result():
+    return {'removed': 0, 'removed_ids': set(), 'deletion_disabled': False, 'blocked': None,
+            'failed': 0, 'unknown': []}
+
+
+def _say_once(key, message, *args):
+    """Log a standing condition the first time only: the clean-up runs every
+    few minutes."""
+    if key not in _plex_prune_said:
+        _plex_prune_said.add(key)
+        logger.info(message, *args)
 
 
 def _prune_superseded_versions(plex, marked, pairs, library_dedup):
+    """``_prune_versions``, unless the other task is already at it."""
+    if not _plex_prune_lock.acquire(blocking=False):
+        return dict(_prune_result(), blocked='another clean-up is still running')
+    try:
+        return _prune_versions(plex, marked, pairs, library_dedup)
+    finally:
+        _plex_prune_lock.release()
+
+
+def _prune_versions(plex, marked, pairs, library_dedup):
     """Remove Plex versions an upgrade left behind.
 
     When Sonarr/Radarr import a better copy they delete the old file; Plex
@@ -1652,27 +1817,34 @@ def _prune_superseded_versions(plex, marked, pairs, library_dedup):
 
     - the clean-up isn't stopped and the duplicate tidy isn't either, and
       the tidy has no follow-up pending for the item;
-    - Plex has exactly one library of that type (so its paths are the
-      local library's);
-    - Plex marked it at least ``_PLEX_PRUNE_MIN_AGE`` ago;
+    - it is in the Plex library that holds the local library's files
+      (``_library_section``);
+    - Plex marked it at least ``_PLEX_PRUNE_SETTLE`` ago and Sonarr/Radarr
+      confirm the swap (``_ArrFiles.confirm``: the version that plays is the
+      file they track now, the missing one isn't), or, without their word,
+      at least ``_PLEX_PRUNE_MIN_AGE`` ago;
     - nothing is at any of its paths, not even a dangling link (an error
       reading the path is not "nothing");
-    - another version of the item in the same folder is seen by Plex and
-      plays for zurgarr;
+    - another version of the item is seen by Plex and plays for zurgarr, in
+      the same folder unless Sonarr/Radarr confirm it (an upgrade may move
+      the file, e.g. out of its season folder);
     - a second Plex read just before the delete still shows it missing,
       naming exactly those paths, and that other version still there;
     - Plex allows media deletion.
 
     After each removal the kept version's paths are checked; if one is gone
-    the clean-up stops (``_PLEX_PRUNE_HALT``) and says so.  An item with
-    nothing else playable waits ``_PLEX_RESCAN_HOLD`` before it's looked
-    at again.  At most ``_PLEX_PRUNE_MAX`` versions per run.  *marked*
+    the clean-up stops (``_PLEX_PRUNE_HALT``) and says so.  An item
+    that couldn't be cleaned is looked at again every run while its newest
+    mark is under ``_PLEX_PRUNE_FRESH`` old (Plex may not have added the
+    replacement yet), then after ``_PLEX_PRUNE_HOLD``, then
+    ``_PLEX_PRUNE_OLD_HOLD``; a newer mark ends the wait.  At most ``_PLEX_PRUNE_MAX`` versions per run.  *marked*
     comes from ``_marked_parts``.  Returns ``{'removed': n, 'removed_ids':
     {(rating key, media id)}, 'deletion_disabled': bool, 'blocked': reason
-    or None}``; a failed Plex read or delete only skips that item.
+    or None, 'failed': removals Plex refused, 'unknown': [media types whose
+    Plex library couldn't be told]}``; a failed Plex read or delete only skips that item.
     """
     from utils.plex_versions import PlexError
-    out = {'removed': 0, 'removed_ids': set(), 'deletion_disabled': False, 'blocked': None}
+    out = _prune_result()
     removed = []   # (title, media_type)
     try:
         out['blocked'] = _plex_prune_blocked()
@@ -1680,36 +1852,52 @@ def _prune_superseded_versions(plex, marked, pairs, library_dedup):
             return out
         pending = _tidy_pending_rating_keys()
         now, mono = time.time(), time.monotonic()
-        for key, until in list(_plex_prune_held.items()):
+        for key, (until, _mark) in list(_plex_prune_held.items()):
             if until <= mono:
                 del _plex_prune_held[key]
         allowed = None
+        arr = _ArrFiles(library_dedup)
         for media_type, (root, parts) in marked.items():
+            if not parts:
+                continue
             try:
-                n_sections = len(plex.sections(media_type))
+                section = _library_section(plex, media_type, root)
             except PlexError as e:
                 logger.info("[plex] Superseded versions not checked for %s — Plex request "
                             "failed: %s", media_type, e)
                 continue
-            if n_sections != 1:
-                logger.info("[plex] Superseded versions not checked for %s — Plex has more "
-                            "than one %s library", media_type, media_type)
+            if section is None:
+                out['unknown'].append(media_type)
+                _say_once(media_type, "[plex] Superseded versions not checked for %s — can't "
+                          "tell which of Plex's %s libraries holds this one's files",
+                          media_type, media_type)
                 continue
+            _plex_prune_said.discard(media_type)
             by_item = {}   # rating key -> {media id: {rel paths}}
-            fresh_enough = {}   # media id -> all parts marked long enough ago
+            age = {}       # media id -> seconds since its last part was marked
+            newest = {}    # rating key -> its newest mark
             for part in parts:
+                if part.section != section:
+                    continue
                 (by_item.setdefault(part.rating_key, {})
                  .setdefault(part.media_id, set()).add(part.rel_path))
-                old = bool(part.deleted_at) and now - part.deleted_at >= _PLEX_PRUNE_MIN_AGE
-                fresh_enough[part.media_id] = fresh_enough.get(part.media_id, True) and old
-            deadline = time.monotonic() + _PLEX_RESCAN_BUDGET
-            for rk, item_marked in sorted(by_item.items()):
+                since = now - part.deleted_at if part.deleted_at else -1   # no time: never
+                age[part.media_id] = min(age.get(part.media_id, since), since)
+                if since >= _PLEX_PRUNE_SETTLE:
+                    newest[part.rating_key] = max(newest.get(part.rating_key, 0),
+                                                  part.deleted_at)
+            deadline = time.monotonic() + _PLEX_PRUNE_BUDGET
+            # Newest first: after a time-out the recent upgrades aren't the ones left over.
+            for rk in sorted(by_item, key=lambda k: (-newest.get(k, 0), k)):
+                item_marked = by_item[rk]
                 if out['removed'] >= _PLEX_PRUNE_MAX:
                     break
-                if rk in pending or rk in _plex_prune_held:
+                if rk in pending or (rk in _plex_prune_held
+                                     and newest.get(rk, 0) <= _plex_prune_held[rk][1]):
                     continue
                 gone = {m: rels for m, rels in item_marked.items()
-                        if fresh_enough.get(m) and all(_version_file_gone(root, r) for r in rels)}
+                        if age[m] >= _PLEX_PRUNE_SETTLE
+                        and all(_version_file_gone(root, r) for r in rels)}
                 if not gone:
                     continue
                 if _out_of_time(deadline):
@@ -1725,30 +1913,38 @@ def _prune_superseded_versions(plex, marked, pairs, library_dedup):
                         return out
                 if not allowed:
                     out['deletion_disabled'] = True
-                    logger.info("[plex] Superseded versions kept — Plex's \"Allow media "
-                                "deletion\" is off")
+                    _say_once('deletion', "[plex] Superseded versions kept — Plex's \"Allow "
+                              "media deletion\" is off")
                     return out
+                _plex_prune_said.discard('deletion')
+                marked_for = now - newest[rk]
+                if marked_for >= _PLEX_PRUNE_FRESH:   # moot when the removal below succeeds
+                    _plex_prune_held[rk] = (mono + (
+                        _PLEX_PRUNE_HOLD if marked_for < _PLEX_PRUNE_MIN_AGE
+                        else _PLEX_PRUNE_OLD_HOLD), newest[rk])
                 try:
                     status = plex.media_status(rk)
                 except PlexError as e:
                     logger.info("[plex] Could not read item %s: %s", rk, e)
                     continue
-                players = {mid: _same_folder_player(status, rels, item_marked, root, pairs,
-                                                    library_dedup)
-                           for mid, rels in gone.items()}
-                if not any(players.values()):
-                    _plex_prune_held[rk] = mono + _PLEX_RESCAN_HOLD
-                    continue
+                players = _players(status, item_marked, root, pairs, library_dedup)
                 for mid, rels in sorted(gone.items()):
-                    keep = players[mid]
-                    if keep is None or out['removed'] >= _PLEX_PRUNE_MAX:
+                    if out['removed'] >= _PLEX_PRUNE_MAX:
+                        break
+                    keep = None
+                    if age[mid] >= _PLEX_PRUNE_MIN_AGE:
+                        keep = next((m for m in players if _same_folder(m, rels)), None)
+                    if keep is None:
+                        keep = next((m for m in players
+                                     if arr.confirm(media_type, m.rel_paths, rels)), None)
+                    if keep is None:
                         continue
                     try:   # re-read right before deleting: Plex may have moved on
-                        fresh = {m.media_id: m for m in plex.media_status(rk)}
+                        latest = {m.media_id: m for m in plex.media_status(rk)}
                     except PlexError as e:
                         logger.info("[plex] Could not re-read item %s: %s", rk, e)
                         break
-                    now_m, now_keep = fresh.get(mid), fresh.get(keep.media_id)
+                    now_m, now_keep = latest.get(mid), latest.get(keep.media_id)
                     if (now_m is None or now_m.exists or set(now_m.rel_paths) != rels
                             or now_keep is None or not now_keep.exists
                             or set(now_keep.rel_paths) != set(keep.rel_paths)
@@ -1757,6 +1953,7 @@ def _prune_superseded_versions(plex, marked, pairs, library_dedup):
                     try:
                         plex.delete_media(rk, mid)
                     except PlexError as e:
+                        out['failed'] += 1
                         logger.warning("[plex] Could not remove superseded version %s of item "
                                        "%s: %s", mid, rk, e)
                         continue
@@ -1804,11 +2001,11 @@ class _RescanFolder:
         self.media_type, self.versions = media_type, versions
 
 
-def _marked_parts(plex):
+def _marked_parts(plex, trashed_only=False):
     """``{media type: (library root, parts Plex marked unavailable)}`` for
     each local library folder that answers — listed once per run and shared
-    by the clean-up and the rescan.  Raises ``PlexError`` when Plex can't be
-    listed."""
+    by the clean-up and the rescan (*trashed_only*: Plex does the filtering).
+    Raises ``PlexError`` when Plex can't be listed."""
     out = {}
     for media_type, env_key in (('show', 'BLACKHOLE_LOCAL_LIBRARY_TV'),
                                 ('movie', 'BLACKHOLE_LOCAL_LIBRARY_MOVIES')):
@@ -1822,7 +2019,7 @@ def _marked_parts(plex):
             logger.info("[plex] Not checking %s for unavailable versions — it isn't readable: %s",
                         root, e)
             continue
-        out[media_type] = (root, plex.unavailable_parts(media_type))
+        out[media_type] = (root, plex.unavailable_parts(media_type, trashed_only=trashed_only))
     return out
 
 
@@ -2814,6 +3011,13 @@ def register_all():
         interval_seconds=_PLEX_RESCAN_INTERVAL,
         description='Rescan folders Plex marked unavailable while a debrid mount was down',
         initial_delay=600,  # 10 min
+    )
+    scheduler.register(
+        'plex_upgrade_cleanup',
+        plex_upgrade_cleanup,
+        interval_seconds=_PLEX_PRUNE_INTERVAL,
+        description='Remove old versions Plex keeps after an upgrade (the trash can on posters)',
+        initial_delay=900,  # 15 min
     )
 
     # Priority 2 — Medium

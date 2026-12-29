@@ -179,7 +179,7 @@ _PD_EDGES = [
 def build_data():
     """Everything the map draws, from the live settings."""
     from utils.scheduled_tasks import (_get_interval, _DUPLICATE_TIDY_INTERVAL,
-                                       _PLEX_RESCAN_INTERVAL)
+                                       _PLEX_PRUNE_INTERVAL, _PLEX_RESCAN_INTERVAL)
     from utils import boot_layout
     pd = _true('PD_ENABLED')
     nodes = dict(_NODES)
@@ -321,7 +321,8 @@ def build_data():
          'short': 'Brings back items Plex marked unavailable during a mount outage.',
          'text': 'If a cloud folder blipped and Plex marked items unavailable, it rescans those '
                  'folders once their files are back. It also removes the old copy Plex keeps '
-                 'after Sonarr or Radarr upgrade a file, when another copy plays.',
+                 'after Sonarr or Radarr upgrade a file, when another copy plays; that part '
+                 'is checked ' + _every(_PLEX_PRUNE_INTERVAL).lower() + '.',
          'links': [['tbmount', 'plex'], ['rdmount', 'plex']]},
         {'key': 'mountcheck', 'code': 'M', 'title': 'Mount check',
          'when': interval('mount_liveness', 'MOUNT_LIVENESS_INTERVAL'),

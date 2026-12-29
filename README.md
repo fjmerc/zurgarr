@@ -102,7 +102,7 @@ observe. Capabilities grouped by intent:
   library scan, and versions Plex marked "unavailable" while a debrid
   mount was briefly down (a container restart) are rescanned once their
   files are back, and the old version Plex keeps after an upgrade is
-  removed when another version plays (not while Plex empties its trash
+  removed within minutes when another version plays (not while Plex empties its trash
   after every scan)
 - **Duplicate-link tidy** (opt-in, `LIBRARY_DUPLICATE_TIDY`) — removes
   extra debrid links that duplicate the copy Sonarr/Radarr track (the

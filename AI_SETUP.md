@@ -85,7 +85,7 @@ PHASES (each ends with a CHECK)
      docker exec -i -w / zurgarr /venv/bin/python /scripts/dedup_library.py plan --out /config/dedup_plan.tsv
    Show me the summary and any rows marked arr-file-mismatch or year-conflict. Wait for my OK, then run "apply --plan /config/dedup_plan.tsv". It writes an undo manifest. Only then turn on LIBRARY_DUPLICATE_TIDY, so new duplicates are removed automatically. Turn on LIBRARY_PREFERENCE_AUTO_ENFORCE only after I've reviewed my prefer-cloud/prefer-local choices: it replaces local files with cloud links, and deletes cloud copies once a local one exists.
 10. Soak test.
-    - Restart the zurgarr container: both mounts come back by themselves, and anything Plex marks "unavailable" clears within a few hours (the Plex rescan job).
+    - Restart the zurgarr container: both mounts come back by themselves, and anything Plex marks "unavailable" clears within a few hours (the Plex rescan job); the old versions upgrades leave clear in about 20 minutes.
     - Reboot the host once: the mounts and the local library come back with no manual steps.
     CHECK: System → Tasks results and Status → Recent Events show no errors.
 

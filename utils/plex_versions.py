@@ -1,5 +1,6 @@
 """Per-item Plex library calls for the duplicate-link tidy and the
-"unavailable" rescan (``scheduled_tasks.plex_unavailable_rescan``).
+"unavailable" rescan and upgrade clean-up
+(``scheduled_tasks.plex_unavailable_rescan``, ``plex_upgrade_cleanup``).
 
 Removing a duplicate debrid link leaves Plex holding that copy as an
 "unavailable" version (auto-empty-trash is deliberately off), so the tidy
@@ -33,6 +34,7 @@ _PAGE_SIZE = 500
 _SECTION_TYPES = {'movie': 'movie', 'show': 'show'}
 _ITEM_TYPE = {'movie': 1, 'show': 4}   # Plex type codes: movie, episode
 _sleep = time.sleep
+_said_multi_folder = set()   # sections already logged as skipped
 
 
 class PlexError(Exception):
@@ -112,11 +114,13 @@ class PlexLibrary:
                 return file[len(root) + 1:]
         return file
 
-    def _iter_parts(self, key, media_type):
-        """``(item, media, part)`` for every part in one section, paged."""
+    def _iter_parts(self, key, media_type, extra=None):
+        """``(item, media, part)`` for every part in one section, paged;
+        *extra* holds more query parameters (a filter)."""
         start = 0
         while True:
             mc = self._request('GET', f'/library/sections/{key}/all', {
+                **(extra or {}),
                 'type': _ITEM_TYPE[media_type],
                 'X-Plex-Container-Start': start,
                 'X-Plex-Container-Size': _PAGE_SIZE,
@@ -141,21 +145,49 @@ class PlexLibrary:
                 for key, _roots in self.sections(media_type)
                 for it, media, part in self._iter_parts(key, media_type)]
 
-    def unavailable_parts(self, media_type):
+    def unavailable_parts(self, media_type, trashed_only=False):
         """Parts Plex has marked unavailable (``deletedAt`` on the version or
         the part) — what a scan during a mount outage leaves behind.
 
         Sections with more than one folder are skipped: a part's relative
-        path can't say which of them it is under."""
+        path can't say which of them it is under.
+
+        *trashed_only* asks Plex for its trashed items alone instead of
+        reading the whole library.  A Plex that ignores the filter returns
+        everything, so the marks are checked here either way."""
         out = []
+        extra = {'trash': 1} if trashed_only else None
         for key, roots in self.sections(media_type):
             if len(roots) != 1:
-                logger.info("[plex] Not checking section %s for unavailable versions — it has "
-                            "%d folders", key, len(roots))
+                if key not in _said_multi_folder:
+                    _said_multi_folder.add(key)
+                    logger.info("[plex] Not checking section %s for unavailable versions — it "
+                                "has %d folders", key, len(roots))
                 continue
             out.extend(self._part_ref(key, it, media, part)
-                       for it, media, part in self._iter_parts(key, media_type)
+                       for it, media, part in self._iter_parts(key, media_type, extra)
                        if media.get('deletedAt') or part.get('deletedAt'))
+        return out
+
+    def sample_paths(self, section, media_type, spots=5, per_spot=10):
+        """Relative paths of files Plex has available, from *per_spot* items
+        at each of *spots* places spread over the section (so one show can't
+        fill the sample) — enough to recognize whose library it is."""
+        out, total = [], None
+        for i in range(spots):
+            start = (total or 0) * i // spots
+            if i and start < per_spot * i:   # a small section: carry on where we were
+                start = per_spot * i
+            if total is not None and start >= total:
+                break
+            mc = self._request('GET', f'/library/sections/{section}/all', {
+                'type': _ITEM_TYPE[media_type], 'X-Plex-Container-Start': start,
+                'X-Plex-Container-Size': per_spot}).get('MediaContainer', {})
+            total = int(mc.get('totalSize') or 0)
+            out.extend(self._rel(part.get('file', ''))
+                       for it in mc.get('Metadata', []) for media in it.get('Media', [])
+                       for part in media.get('Part', [])
+                       if not media.get('deletedAt') and not part.get('deletedAt'))
         return out
 
     def media_status(self, rating_key):

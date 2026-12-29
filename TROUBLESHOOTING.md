@@ -617,20 +617,23 @@ as a missing version, and with "Empty trash automatically after every scan"
 off it stays until the trash is emptied. One such episode puts the trash
 can on the whole show.
 
-Fix: with `PLEX_REFRESH=true`, the Plex rescan task (10 minutes after
-start, then every 3 hours) removes such a version once Plex has marked it
-for at least a day, nothing is left at its path, and the same episode or
-movie has another version in the same folder that plays — up to 200 a run;
-Activity shows "Plex clean-up". It needs Plex's "Allow media deletion"
-(Settings → Library) on and one Plex library per type (movies, shows);
-otherwise the task result says why and nothing is removed. It also waits
+Fix: with `PLEX_REFRESH=true`, zurgarr looks for such versions every 10
+minutes and removes one when nothing is left at its path and the same
+episode or movie has another version that plays. If Sonarr or Radarr
+confirm that version is their current file, that takes about 10–20 minutes
+after the upgrade; if they can't, it waits until Plex has marked the old
+one for a day, and the other version must be in the same folder. Up to 200 go per run; Activity shows
+"Plex clean-up". It needs Plex's "Allow media deletion" (Settings →
+Library) on; otherwise the task result says so and nothing is removed.
+With several Plex movie (or show) libraries, only the one holding the
+Sonarr/Radarr folders is cleaned; if zurgarr can't tell which that is, the
+log says so. It also waits
 while the duplicate tidy is stopped. A version whose link is still there
 but whose debrid file is missing is a mount outage, not an upgrade, and is
 rescanned instead (entry above). An item with no other playable version —
 the file is really gone — is left alone: get it again in Sonarr/Radarr, or
-remove it yourself (Plex: the library's ⋯ menu → Empty Trash). To clear
-them straight away, run the `plex_unavailable_rescan` task from the
-System page.
+remove it yourself (Plex: the library's ⋯ menu → Empty Trash). To check
+straight away, run the `plex_upgrade_cleanup` task from the System page.
 
 If the task result says the clean-up is stopped, a kept copy disappeared
 right after an old version was removed — the alert and the log name the
