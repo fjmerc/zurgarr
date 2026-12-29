@@ -579,21 +579,23 @@ class TestSameShowSubdirs:
         assert set(eps) == {(2, 3)}
         assert eps[(2, 3)]['path'] == "/m/a.mkv"
 
-    def test_untagged_video_keeps_whole_release_out(self, tmp_dir):
-        """One untagged video in any same-show subfolder and none of them
-        count: a release the scan can't fully account for must never read
-        as seen (prefer-local would delete it while that file went
-        unchecked)."""
+    def test_untagged_video_is_left_out_and_keeps_the_release(self, tmp_dir):
+        """An untagged video doesn't hide the pack's other episodes, but the
+        release still can't be deleted: that file has no known local copy."""
+        from utils.library import _show_release_problem
         pack = "Pagan Peak (2019) S01-S03 (1080p BluRay)"
         contents = {'files': [], 'season_files': {
             "Pagan Peak (2019) S01": [("Pagan Peak (2019) - S01E01.mkv", 5, "/m/1.mkv")],
             "Pagan Peak (2019) S02": [("Pagan Peak - 2x01.mkv", 5, "/m/2.mkv")],
         }}
-        assert LibraryScanner._collect_episodes_from_webdav(contents, pack) == {}
+        assert set(LibraryScanner._collect_episodes_from_webdav(contents, pack)) == {(1, 1)}
         root = os.path.join(tmp_dir, pack)
         self._touch(root, "Pagan Peak (2019) S01", "Pagan Peak (2019) - S01E01.mkv")
         self._touch(root, "Pagan Peak (2019) S02", "Pagan Peak - 2x01.mkv")
-        assert _collect_episodes(root) == {}
+        eps = _collect_episodes(root)
+        assert set(eps) == {(1, 1)}
+        indexed = [(k, i['path']) for k, i in eps.items()]
+        assert '2x01' in _show_release_problem(root, indexed, {(1, 1), (2, 1)})
 
     def test_season_folders_win_over_same_show_subdirs(self):
         contents = {'files': [], 'season_files': {

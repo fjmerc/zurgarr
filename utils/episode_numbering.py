@@ -7,6 +7,7 @@ Sonarr's.  Pure functions: no Sonarr, TMDB or disk access.
 """
 
 import re
+import unicodedata
 
 from utils.library_dedup import _GENERIC_TITLE_WORDS, _SHOW_STOPWORDS, parse_episode_numbers
 from utils.tmdb import _TAG_WORDS, _TITLE_MIN_CHARS, _name_tokens, _title_window
@@ -20,7 +21,8 @@ UNPLACED = 2000
 _GENERIC = _GENERIC_TITLE_WORDS | _SHOW_STOPWORDS | {
     'season', 'series', 'premiere', 'special', 'of'}
 
-_TAG = re.compile(r'S\d{1,2}E\d{1,2}', re.IGNORECASE)
+# "S02E01", or "S02.E01" written apart.
+_TAG = re.compile(r'S\d{1,2}(?:(?<=S\d\d)[ ._])?E\d{1,2}', re.IGNORECASE)
 # What may follow the episode title in a file name.  Anything else means the
 # name goes on, i.e. it is a longer title ("The Price" / "The Price Of ...").
 _AFTER_TITLE = re.compile(
@@ -113,15 +115,102 @@ def place_on_sonarr(files, sonarr_episodes, tmdb_episodes, show_title):
     return {k: v for k, v in placed.items() if targets.count(v) == 1}
 
 
+# Words release names put near the title that are no part of one, on top of
+# _TAG_WORDS.
+_NOT_TITLE = {'dual', 'final', 'cut', 'audio', 'version', 'edition', 'and', 'pt', 'part'}
+# "-KILLERS.mkv", "-NTb[rartv].mkv": the release group.
+_GROUP_RE = re.compile(r'-[a-z0-9]+(?:\[[^\]]*\])?(?=\.\w{2,4}$)', re.IGNORECASE)
+_NO_TITLE = {'tba', 'tbd'}
+
+
+def _title_words(text):
+    """``_name_tokens`` with accents folded ("Tiburón" / "Tiburon"), "Pt"
+    read as "Part" and "and" dropped (names may write "&")."""
+    text = unicodedata.normalize('NFKD', text or '')
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    return ['part' if w == 'pt' else w for w in _name_tokens(text) if w != 'and']
+
+
+def _telling_words(words, show_words):
+    """The words of a title that can tell it from another episode's."""
+    return {w for w in words if len(w) > 2 and not w.isdigit() and w not in _GENERIC
+            and w not in _TAG_WORDS and w not in _NOT_TITLE and w not in show_words}
+
+
+def _said_title(words):
+    """``(title part, everything)`` after the episode tag in a name's words."""
+    window = _title_window(words)
+    end = next((i for i, w in enumerate(window)
+                if w in _TAG_WORDS or _AFTER_TITLE.fullmatch(w)), len(window))
+    return window[:end], window
+
+
+def _alike(words, others):
+    """True when a word of each begins the same: "Nights" / "Night"."""
+    return any(a[:4] == b[:4] for a in words for b in others)
+
+
+def title_confirms(name, title, show_title):
+    """True when every word of an episode *title* is in the file *name*, in
+    whatever order ("Survivorman Bigfoot: Mystery of Bigfoot Mountain" in
+    "Survivorman-Bigfoot.S02E03.Mystery.of.Bigfoot.Mountain").  At least two
+    of them must not be the show's own, and the file must hold one episode."""
+    words = _title_words(title)
+    if (len(_telling_words(words, set(_title_words(show_title)))) < 2
+            or len(parse_episode_numbers(name)) != 1):
+        return False
+    said_in = _title_words(name)
+    said, window = _said_title(said_in)
+    before = said_in[:len(said_in) - len(window)]
+    return set(words) <= set(before) | set(said)
+
+
+def title_says_other(key, name, episodes, show_title):
+    """The episodes of the same season that the title in a file's *name*
+    fits instead of the one its number *key* gives; empty when nothing
+    speaks against the number.  Only a reason to doubt it: a release can
+    also carry the right episode under a wrong title.
+
+    The file's title must have nothing of its own episode's title, and
+    either be another's or share a long word with one ("Mexican Desert
+    Island" / "Tiburón Island Coast").  Or another's whole title (two words
+    or more) is in the name and says more than what fits its own.  Names of
+    several episodes and episodes Sonarr has no title for yet say nothing.
+    """
+    if len(parse_episode_numbers(name)) != 1:
+        return []
+    show = set(_title_words(show_title))
+    titles = {(e['seasonNumber'], e['episodeNumber']): _telling_words(
+        _title_words(e.get('title')), show) - _NO_TITLE
+        for e in episodes or () if e.get('seasonNumber') and e.get('episodeNumber')}
+    own = titles.get(key)
+    if not own:
+        return []
+    title, window = _said_title(_title_words(_GROUP_RE.sub('', name)))
+    said, whole = _telling_words(title, show), _telling_words(window, show)
+    if own <= whole:
+        return []
+
+    def fits(words):
+        if len(words) > 1 and words <= whole and len(words) > len(own & whole):
+            return True
+        return bool(said) and not _alike(own, said) and (
+            said == words or (len(said) > 1 and any(len(w) > 4 for w in words & said)))
+    return sorted(k for k, words in titles.items()
+                  if k != key and k[0] == key[0] and words and fits(words))
+
+
 def retag(filename, season, episode):
     """*filename* with its SxxEyy tag saying (*season*, *episode*), so Sonarr
     reads the link as the episode it is; None for a tagged file that has no
-    real number (``UNPLACED``).  Untagged names are returned as they are."""
+    real number (``UNPLACED``).  A tag written apart ("S02.E01") is closed up,
+    so every reader of the link understands it.  Untagged names are returned
+    as they are."""
     m = _TAG.search(filename)
     if not m:
         return filename
     own = tuple(int(n) for n in re.findall(r'\d+', m.group(0)))
-    if own == (season, episode):
+    if own == (season, episode) and re.fullmatch(r'S\d+E\d+', m.group(0), re.IGNORECASE):
         return filename
     if episode >= 1000:
         return None

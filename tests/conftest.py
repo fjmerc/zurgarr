@@ -174,3 +174,16 @@ def _clear_alt_search_registry():
     import utils.blackhole as bh
     with bh._alt_inflight_lock:
         bh._alt_inflight.clear()
+
+
+@pytest.fixture(autouse=True)
+def _forget_episode_titles():
+    """The library's memory of Sonarr's titles, file lengths and set-aside
+    releases is kept for hours; tests reuse the same series ids."""
+    yield
+    import utils.library as lib
+    for store in (lib._episode_titles, lib._titles_failed, lib._probed_minutes, lib._probe_failures,
+                  lib._set_aside, lib._unchecked_releases, lib._refused_files):
+        store.clear()
+    lib._series_names_index = (None, {})
+    lib._known_series = None

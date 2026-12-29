@@ -22,17 +22,17 @@ from utils.logger import get_logger
 
 logger = get_logger()
 
-# S01E05, S02E18E19, S01E01-E02, S01E01-02.  The look-behind keeps "xS01E01"
+# S01E05, S01.E05, S02E18E19, S01E01-E02, S01E01-02.  The look-behind keeps "xS01E01"
 # tokens from matching mid-word; the range tail must end the token, so
 # "E01-2645" and "E01-720p" are not ranges.
 _EPISODE_RE = re.compile(
-    r'(?<![A-Za-z0-9])S(\d{1,2})E(\d{1,3})((?:E\d{1,3})+|-E?\d{1,3}(?![A-Za-z0-9]))?',
+    r'(?<![A-Za-z0-9])S(\d{1,2})(?:(?<=S\d\d)[ ._])?E(\d{1,3})((?:E\d{1,3})+|-E?\d{1,3}(?![A-Za-z0-9]))?',
     re.IGNORECASE)
 _EXTRA_EP_RE = re.compile(r'E(\d{1,3})', re.IGNORECASE)
 # Further episodes after the first group: "S01E01-S01E02", "S01E01.E02",
 # "S01E01 & E02", "S01E01,E02", "S01E01~E02" — and Sonarr's "extend" style
 # "S01E01-02-03" (a bare "-NN" that is the next episode).
-_MORE_EPISODES_RE = re.compile(r'[\s._+,&~-]*(?:S(\d{1,2}))?E(\d{1,3})(?!\d)', re.IGNORECASE)
+_MORE_EPISODES_RE = re.compile(r'[\s._+,&~-]*(?:S(\d{1,2})(?:(?<=S\d\d)[ ._])?)?E(\d{1,3})(?!\d)', re.IGNORECASE)
 _EXTEND_EPISODE_RE = re.compile(r'-(\d{1,3})(?![A-Za-z0-9])')
 # A range tail only counts when it moves forward by at most this many
 # episodes — "S01E01 1080p-264" style tails must never read as a range.

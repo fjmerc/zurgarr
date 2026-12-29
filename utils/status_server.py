@@ -2641,6 +2641,22 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
                 from utils.arr_client import get_download_service, SonarrClient, RadarrClient
                 client, service_name = get_download_service(media_type)
 
+                if media_type != 'movie':
+                    from utils.library import get_scanner
+                    scanner = get_scanner()
+                    try:
+                        wanted = ((int(values['season']), {int(e) for e in episodes})
+                                  if episodes and values.get('season') is not None else (None, None))
+                    except (ValueError, TypeError):
+                        wanted = (None, None)       # refused below, or every episode
+                    if scanner and scanner.cloud_copy_unchecked(title, *wanted) is True:
+                        self._send_json_response(400, json.dumps({
+                            'error': 'Not removed: the cloud copy\'s episode numbers could not be '
+                                     'checked against Sonarr, so the local file may be the only '
+                                     'copy of this episode.'
+                        }))
+                        return
+
                 if service_name == 'sonarr' and episodes:
                     season = values.get('season')
                     if season is None:

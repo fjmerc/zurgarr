@@ -691,6 +691,7 @@ def _file_show_keys(name):
     return set() if _EPISODE_ID_PATTERN.search(title) else _title_match_keys(title)
 
 
+# Decides what may be deleted, so a tag written apart ("S02.E01") isn't clear.
 _CLEAR_EPISODE_RE = re.compile(r'(?<![a-z\d])S(\d{1,2})E(\d{1,3})(?!\d)', re.IGNORECASE)
 _EPISODE_TAG_RE = re.compile(r'S\d+[\s._-]*E\d+', re.IGNORECASE)
 # A number right after the tag that may be a second episode ("E01 and E02",
@@ -721,7 +722,8 @@ def _uncovered_video(folder, videos, indexed, local):
     Its name must state one episode (``_clear_episode``) that is local, and
     the show must be this one: the release's own title in a folder of that
     show, or no title at all for a file the scan listed.  Anything unclear
-    is uncovered."""
+    is uncovered, and so is a file the scan set aside or whose folder is
+    named for another season."""
     listed = _listed_paths(folder, indexed)
     release = os.path.basename(os.path.normpath(folder))
     # A "Season 2"-only folder can be numbered differently from the library
@@ -736,7 +738,12 @@ def _uncovered_video(folder, videos, indexed, local):
         if any(_loosely_same_show(d, release) for d in dirs):
             return rel
         episode = _clear_episode(name)
+        if not renumbered and episode and any(
+                _subdir_season(d) not in (None, episode[0]) for d in dirs):
+            return rel      # its folder says another season
         key = listed.get(rel.replace('&', ''))
+        if key and key[1] >= 1000:
+            return rel      # not the episode its name says (_check_titles)
         if renumbered:
             if episode and key in local:
                 continue
@@ -757,6 +764,10 @@ def _show_release_problem(folder, indexed, local):
     listed has a local copy, or None.  The scan skips some files (a film
     beside the season folders), and this is the last look before a delete.
     Arguments as for ``_uncovered_video``."""
+    if _same_release_key(os.path.basename(os.path.normpath(folder))) in _unchecked_releases:
+        return 'its episode numbers could not be checked against Sonarr'
+    if _same_release_key(os.path.basename(os.path.normpath(folder))) in _set_aside:
+        return 'a file in it holds another episode than its name says'
     videos = _release_videos(folder)
     if videos is None:
         return 'its folder could not be read'
@@ -1038,8 +1049,10 @@ def _parse_folder_name(name):
     return _clean_title(title, year)
 
 
-_EPISODE_PATTERN = re.compile(r'S\d{1,2}E\d{1,2}', re.IGNORECASE)
-_EPISODE_ID_PATTERN = re.compile(r'S(\d{1,2})E(\d{1,2})', re.IGNORECASE)
+# "S02E01", or "S02.E01" / "S02 E01" written apart (two-digit season only).
+_EPISODE_PATTERN = re.compile(r'S\d{1,2}(?:(?<=S\d\d)[ ._])?E\d{1,2}', re.IGNORECASE)
+_EPISODE_ID_PATTERN = re.compile(
+    r'S(\d{1,2})(?:(?<=S\d\d)[ ._])?E(\d{1,2})', re.IGNORECASE)
 # Season-dir recognition — three live pack dialects (all observed on the
 # TB mount as owned-but-invisible content):
 #   1. "Season 1", "Season 1 (BluRay)", "Season 3 [1080p x265]" — the word
@@ -1078,10 +1091,10 @@ _SEASON_DIR_PATTERN = re.compile(
 # source tag.  Files inside a matched season dir that lack an SxxEyy tag
 # get synthetic sequential episode keys, so a false-positive season dir
 # injects phantom episodes into season_data (Plex-visible junk); this
-# denylist is the guard.
+# denylist is the guard.  "x264-Scene" is a release group, not a clip.
 _SEASON_DIR_JUNK_TAIL = re.compile(
     r'\b(?:extras?|featurettes?|bonus(?:es)?|specials?|samples?'
-    r'|subs?|subtitles?|trailers?|interviews?|scenes?|bloopers?'
+    r'|subs?|subtitles?|trailers?|interviews?|(?<![xh]26[45]-)scenes?|bloopers?'
     r'|making[\s.-]of|plex[\s.-]versions?)\b',
     re.IGNORECASE,
 )
@@ -1224,33 +1237,68 @@ def _note_deep_media(bucket, inner_parts):
     """Flag a WebDAV/API folder bucket that holds video nested deeper than
     ``<release>/<subfolder>/<file>`` outside junk folders.  The buckets
     keep only the first two levels, so the collector can't place such a
-    file — and a release holding one must never count as fully seen
-    (``_same_show_subdir_episodes``)."""
+    file, and then leaves out the same-show subfolders
+    (``_collect_episodes_from_webdav``)."""
     if (len(inner_parts) > 2
             and os.path.splitext(inner_parts[-1])[1].lower() in MEDIA_EXTENSIONS
             and not any(_is_junk_folder(d) for d in inner_parts[:-1])):
         bucket['deep_media'] = True
 
 
-def _same_show_subdir_episodes(subdir_files, folder_name):
+_SUBDIR_SEASON_RE = re.compile(r'(?<![a-z\d])S(?:eason[\s._-]*)?(\d{1,2})(?![\dE])', re.IGNORECASE)
+
+
+def _subdir_season(name):
+    """The one season a release's subfolder is named for, or None."""
+    seasons = {int(n) for n in _SUBDIR_SEASON_RE.findall(name)}
+    if len(seasons) != 1 or _MULTI_SEASON_RANGE_PATTERN.search(name):
+        return None
+    return seasons.pop()
+
+
+def _same_show_subdir_episodes(subdirs, folder_name):
     """Episodes from a release's same-show subfolders (``_same_show_subdir``),
-    *subdir_files* a list of ``(fname, size, path)`` per subfolder.  Their
-    tagged media only — and none at all when any of them holds an untagged
-    video: the release then stays invisible as before, so it never counts as
-    fully seen (prefer-local deletes only torrents whose every file the scan
-    accounted for)."""
-    tagged = []
-    for files in subdir_files:
+    *subdirs* a list of ``(subfolder name, [(fname, size, path)])``.
+
+    Only their tagged media: an untagged video ("Show and Son Ontario.mkv")
+    is left out.  The release still never counts as fully seen: deleting it
+    takes a look at every video on disk (``_uncovered_video``).  None at all
+    when a subfolder holds folders of its own (``_scandir_files``).
+
+    A file tagged with another season than its folder's ("Show-Bigfoot.S02E03"
+    in "Show.S06") is numbered some other way.  It gets a placeholder number,
+    with ``_claims`` the episode it may be: the folder's season, if its title
+    proves it (``_check_titles``)."""
+    from utils.episode_numbering import UNPLACED
+    tagged = {}
+    for subdir, files in subdirs:
+        season = _subdir_season(subdir)
         for fname, fsize, fpath in files:
             if os.path.splitext(fname)[1].lower() not in MEDIA_EXTENSIONS:
                 continue
+            if fname == _NESTED_FOLDER:
+                return {}
             ep_match = _EPISODE_ID_PATTERN.search(fname)
             if not ep_match:
-                return {}
-            tagged.append(((int(ep_match.group(1)), int(ep_match.group(2))),
-                           {'file': fname, 'path': fpath, 'size_bytes': fsize,
-                            'folder': folder_name}))
-    return dict(tagged)
+                continue
+            key = (int(ep_match.group(1)), int(ep_match.group(2)))
+            info = {'file': fname, 'path': fpath, 'size_bytes': fsize, 'folder': folder_name}
+            if season is not None and season != key[0]:
+                info.update(_claims=(season, key[1]), _own=key)
+                key = (season, UNPLACED + key[0] * 100 + key[1])
+            tagged[key] = info
+    return tagged
+
+
+def _by_own_numbers(episodes):
+    """A local folder's episodes with every file under the number in its own
+    name: ``_claims`` are only for cloud releases, whose titles are checked."""
+    out = {k: i for k, i in episodes.items() if '_claims' not in i}
+    for info in episodes.values():
+        if '_claims' in info:
+            out.setdefault(info['_own'], {k: v for k, v in info.items()
+                                          if k not in ('_claims', '_own')})
+    return out
 
 
 def _season_folder_block_name(folder_name, show_title):
@@ -1266,6 +1314,264 @@ def _block_names(path, mount_target_pairs):
         return [release]
     show_title = _parse_folder_name(os.path.basename(path))[0]
     return [release, _season_folder_block_name(release, show_title)]
+
+
+_series_names_index = (None, {})     # (the series list indexed, {norm title: [series]})
+
+
+def _sonarr_series_named(listed, norm, year):
+    """The series of Sonarr's list *listed* whose title or alternate title is
+    *norm* (``_norm_for_matching``), a year apart at most when both are
+    known."""
+    global _series_names_index
+    if not listed or not norm:
+        return []
+    indexed, index = _series_names_index
+    if indexed is not listed:       # the list is cached, so once per fetch
+        index = {}
+        for series in listed:
+            names = [series.get('title')] + [
+                a.get('title') for a in series.get('alternateTitles') or () if isinstance(a, dict)]
+            for key in {_norm_for_matching(_YEAR_SUFFIX_RE.sub('', n or '')) for n in names}:
+                index.setdefault(key, []).append(series)
+        _series_names_index = (listed, index)
+    return [s for s in index.get(norm, ())
+            if not year or not s.get('year') or abs(s['year'] - year) <= 1]
+
+
+# Episode titles and runtimes by series id, ``(fetched at, episodes)``.  They
+# rarely change, so they are kept long and outlive a Sonarr outage.
+_EPISODE_TITLES_TTL = 6 * 3600
+_UNTITLED_TTL = 1800        # while an episode is still "TBA"
+_LOAD_TITLES_SECONDS = 12
+_episode_titles = {}
+_titles_failed = {}         # series id -> when it last didn't answer
+_known_series = None        # Sonarr's series list as last answered, for _check_titles
+
+
+def _titles_fresh(known):
+    if not known:
+        return False
+    untitled = any((e.get('title') or 'TBA').strip().upper() in ('TBA', 'TBD') for e in known[1])
+    return time.monotonic() - known[0] < (_UNTITLED_TTL if untitled else _EPISODE_TITLES_TTL)
+
+
+def _sonarr_titles(client, series_id, fetch=None):
+    """A series' episodes from Sonarr for their titles only (``hasFile`` may
+    be hours old), the last known when it doesn't answer, else None.  An
+    empty list is no answer: Sonarr fills a new series in after adding it."""
+    known = _episode_titles.get(series_id)
+    if _titles_fresh(known):
+        return known[1]
+    episodes = (fetch or _get_sonarr_episodes)(client, series_id)
+    if not episodes:
+        _titles_failed[series_id] = time.monotonic()
+        return known[1] if known else None
+    _titles_failed.pop(series_id, None)
+    _episode_titles[series_id] = (time.monotonic(), episodes)
+    return episodes
+
+
+def _load_sonarr_titles():
+    """Fetch the series list and titles ``_check_titles`` needs, a few series
+    at a time, before the scan's clock starts; the scan itself never asks
+    Sonarr for them.  Stops after ``_LOAD_TITLES_SECONDS`` (the next scan
+    loads more), and asks for series that failed before last, so they can't
+    keep the others waiting.  What was known stays when Sonarr is down."""
+    global _known_series
+
+    def fetch(client, series_id):
+        try:
+            return client.get_episodes(series_id, strict=True)
+        except Exception as e:
+            logger.debug("[library] No episode titles for series %s: %s", series_id, e)
+            return None
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        from utils.arr_client import get_download_service
+        client, svc = get_download_service('show')
+        if not client or svc != 'sonarr':
+            return
+        end = time.monotonic() + _LOAD_TITLES_SECONDS
+        # Not get_all_series: a refused request (wrong API key) reads as an
+        # empty Sonarr there.
+        listed = client._get('/api/v3/series', strict=True)
+        if not isinstance(listed, list):
+            logger.warning("[library] Sonarr refused its series list — using what was known")
+            return
+        _known_series = listed
+        ids = [s['id'] for s in listed if s.get('id') is not None]
+        ids = sorted((i for i in ids if not _titles_fresh(_episode_titles.get(i))),
+                     key=lambda i: _titles_failed.get(i, 0))
+        if ids:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(lambda i: _sonarr_titles(client, i, fetch)
+                              if time.monotonic() < end else None, ids))
+    except Exception as e:
+        logger.warning("[library] Could not load Sonarr's episode titles: %s", e)
+
+
+_PROBE_TIMEOUT = 8
+_PROBE_PAUSE_SECONDS = 600
+_PROBE_MAX_FAILURES = 3
+_PROBE_RETRY_SECONDS = 6 * 3600
+_probed_minutes = {}        # path -> minutes
+_probe_failures = {}        # path -> when
+
+
+def _probe_length(path):
+    """A cloud file's length in minutes, or None.  Lengths are remembered.
+    ``_PROBE_MAX_FAILURES`` failed reads pause all of them, so a hung mount
+    can't hold up a scan; a file that failed is left alone for longer than
+    the pause, so a few dead ones can't keep the others from being read."""
+    if path in _probed_minutes:
+        return _probed_minutes[path]
+    now = time.monotonic()
+    failures = list(_probe_failures.items())
+    for p, ts in failures:
+        if now - ts >= _PROBE_RETRY_SECONDS:
+            _probe_failures.pop(p, None)
+    if (path in _probe_failures
+            or sum(now - ts < _PROBE_PAUSE_SECONDS for _p, ts in failures) >= _PROBE_MAX_FAILURES):
+        return None
+    on_disk = _mount_path_on_disk(path)
+    if not os.path.exists(on_disk):
+        return None         # not on the mount yet: no failure to remember
+    from utils.media_check import probe_minutes
+    minutes = probe_minutes(on_disk, timeout=_PROBE_TIMEOUT)
+    if minutes is None:
+        _probe_failures[path] = time.monotonic()
+    else:
+        _probed_minutes[path] = minutes
+    return minutes
+
+
+def _wrong_title(path, key, listed, show_title):
+    """Whether the title in a cloud file's name fits another episode of the
+    season than *key*, and its length doesn't back *key* either: a release
+    can name the right episode wrongly (Daredevil: Born Again S01E02 "With
+    Interest" runs 47 min like E02; the real E05 runs 40)."""
+    from utils.episode_numbering import title_says_other
+    others = title_says_other(key, os.path.basename(path), listed, show_title)
+    if not others:
+        return False
+    runtimes = {(e.get('seasonNumber'), e.get('episodeNumber')): e.get('runtime') or 0
+                for e in listed}
+    own = runtimes.get(key) or 0
+    if not own or any(not runtimes.get(o) or abs(runtimes[o] - own) < 4 for o in others):
+        return True         # lengths can't tell them apart
+    minutes = _probe_length(path)
+    return minutes is None or abs(minutes - own) >= 2
+
+
+_VERDICT_SECONDS = 6 * 3600
+# release (``_same_release_key``) -> (when, episodes it doesn't really hold)
+_set_aside = {}
+# Releases whose numbers couldn't be checked: Sonarr never gave their titles,
+# or has no single show of that name.  Saved with the library cache.
+_unchecked_releases = set()
+# Files the link pass turned down.  It can find a show the scan couldn't (by
+# TMDB id); scans that can't check the title themselves then go by this.
+_refused_files = set()
+
+
+def _is_set_aside(release_name, season, episode):
+    """Whether *release_name* is in the cloud account but its file for the
+    episode (any of the season when None) turned out to be another one.
+    Forgotten when no scan has seen the release for ``_VERDICT_SECONDS``."""
+    when, episodes = _set_aside.get(_same_release_key(release_name or ''), (0, ()))
+    return (bool(episodes) and time.monotonic() - when < _VERDICT_SECONDS
+            and any(s == season and episode in (None, e) for s, e in episodes))
+
+
+def _unchecked_shows(path_index):
+    """Norms of the shows with a file from a release in
+    ``_unchecked_releases``: which episode it holds is not sure enough to
+    delete anything by."""
+    if not _unchecked_releases:
+        return set()
+    unchecked = _unchecked_releases.copy()
+    return {norm for (norm, _s, _e), path in path_index.items()
+            if any(_same_release_key(part) in unchecked for part in path.split(os.sep))}
+
+
+def _check_titles(folder_name, title, year, episodes):
+    """Set aside the files whose name speaks against their number.
+
+    Releases number some shows their own way, so a tag alone can put one
+    episode's file on another's place.  With Sonarr's episode titles at hand,
+    a file whose title fits another episode loses its number
+    (``_wrong_title``), and one with ``_claims`` gets the claimed number when
+    its title proves it.  Set aside means a placeholder number
+    (``UNPLACED``): not linked, and the episode still counts as missing.
+
+    Works from what ``_load_sonarr_titles`` fetched.  When that doesn't name
+    the show's episodes, numbers stay as they are, but nothing is deleted by
+    them (``_unchecked_shows``), and the link pass asks Sonarr itself and
+    makes no link without an answer."""
+    from utils.episode_numbering import UNPLACED, title_confirms
+    release = _same_release_key(folder_name)
+    if not any(k[1] < 1000 or '_claims' in i for k, i in episodes.items()):
+        _set_aside.pop(release, None)
+        _unchecked_releases.discard(release)
+        return episodes
+    listed, show_title, unchecked = None, title, False
+    try:
+        from utils.arr_client import get_download_service
+        client, svc = get_download_service('show')
+        if client and svc == 'sonarr':
+            matches = _sonarr_series_named(_known_series, _norm_for_matching(title), year)
+            if len(matches) == 1:
+                show_title = matches[0].get('title') or title
+                listed = (_episode_titles.get(matches[0]['id']) or (0, None))[1]
+            # A Sonarr with no series at all manages none: nothing to check by.
+            unchecked = not listed and _known_series != []
+    except Exception as e:
+        unchecked = True
+        logger.warning("[library] Could not check the episode titles of %r: %s", title, e)
+    if unchecked:
+        _unchecked_releases.add(release)
+    else:
+        _unchecked_releases.discard(release)
+    listed = listed or ()
+    names = {(e.get('seasonNumber'), e.get('episodeNumber')): e.get('title') for e in listed}
+    result, claims, wrong = {}, [], set()
+    for key, info in episodes.items():
+        if '_claims' in info:
+            claims.append((key, info))
+        elif key[0] and key[1] < 1000 and (
+                _wrong_title(info.get('path') or info.get('file') or '',
+                             key, listed, show_title)
+                if listed else info.get('path') in _refused_files):
+            logger.debug("[library] %r doesn't look like %s S%02dE%02d; not using it",
+                         info.get('file'), title, *key)
+            wrong.add(key)
+            result[(key[0], UNPLACED + key[1])] = info
+        else:
+            result[key] = info
+    for key, info in claims:
+        info = dict(info)
+        claimed = info.pop('_claims')
+        info.pop('_own')
+        proven = claimed not in result and title_confirms(
+            info.get('file') or '', names.get(claimed), show_title)
+        result[claimed if proven else key] = info
+    wrong -= set(result)
+    if wrong:
+        _set_aside[release] = (time.monotonic(), wrong)
+    else:
+        _set_aside.pop(release, None)
+    return result
+
+
+def _identify_release(folder_name, title, year, episodes):
+    """A release's ``(title, year, episodes)`` after ``_place_season_folder``
+    and, for a release that numbers its own files, ``_check_titles``."""
+    title, year, episodes = _place_season_folder(folder_name, title, year, episodes)
+    if episodes and not _match_season_dir(folder_name):
+        episodes = _check_titles(folder_name, title, year, episodes)
+    return title, year, episodes
 
 
 def _place_season_folder(folder_name, title, year, episodes):
@@ -1313,12 +1619,7 @@ def _place_season_folder(folder_name, title, year, episodes):
             block_name = _season_folder_block_name(folder_name, show_title)
             return show_title, show_year, {
                 k: dict(i, folder=block_name) for k, i in episodes.items()}
-        matches = [
-            s for s in _get_sonarr_series_list(client) or ()
-            if norm in {_norm_for_matching(_YEAR_SUFFIX_RE.sub('', t or '')) for t in
-                        [s.get('title')] + [a.get('title') for a in s.get('alternateTitles') or ()
-                                            if isinstance(a, dict)]}
-            and (not show_year or not s.get('year') or abs(s['year'] - show_year) <= 1)]
+        matches = _sonarr_series_named(_get_sonarr_series_list(client), norm, show_year)
         if len(matches) != 1:
             return unchanged
         sonarr_episodes = _get_sonarr_episodes(client, matches[0]['id'])
@@ -1656,8 +1957,8 @@ def _collect_episodes(folder_path):
     Returns dict: {(season_num, ep_num): {'file': str, 'path': str, 'folder': str}}
     Handles both structured (Season X subdirs) and flat layouts (S01E01.mkv
     directly in folder), plus the tagged files of same-show subfolders —
-    unless the release holds anything the scan can't place (see
-    ``_same_show_subdir_episodes``).
+    unless the release holds another show's folder or folders nested too
+    deep to read (see ``_same_show_subdir_episodes``).
     """
     episodes = {}
     same_show = []
@@ -1671,7 +1972,7 @@ def _collect_episodes(folder_path):
                     season_match = _match_season_dir(entry.name)
                     if not season_match:
                         if _same_show_subdir(entry.name, folder_name):
-                            same_show.append(_scandir_files(entry.path))
+                            same_show.append((entry.name, _scandir_files(entry.path)))
                         else:
                             other_dirs.append(entry)
                         continue
@@ -1727,10 +2028,14 @@ def _collect_episodes(folder_path):
     return episodes
 
 
+# Stands in for a folder _scandir_files doesn't, or can't, read.
+_NESTED_FOLDER = 'nested-folder.mkv'
+
+
 def _scandir_files(path):
     """``(name, size, path)`` of the regular files directly in *path*.  An
     unreadable folder, or one holding a non-junk folder (whose contents this
-    doesn't read), reads as holding an untagged video, so the same-show pass
+    doesn't read), holds a ``_NESTED_FOLDER`` entry, so the same-show pass
     treats it as not understood rather than as empty."""
     out = []
     try:
@@ -1738,7 +2043,7 @@ def _scandir_files(path):
             for f in it:
                 if f.is_dir(follow_symlinks=False):
                     if not _is_junk_folder(f.name):
-                        out.append(('nested-folder.mkv', 0, f.path))
+                        out.append((_NESTED_FOLDER, 0, f.path))
                     continue
                 if f.is_file(follow_symlinks=False):
                     try:
@@ -1747,7 +2052,7 @@ def _scandir_files(path):
                         sz = 0
                     out.append((f.name, sz, f.path))
     except OSError:
-        return [('unreadable.mkv', 0, path)]
+        return [(_NESTED_FOLDER, 0, path)]
     return out
 
 
@@ -4638,6 +4943,9 @@ def verify_switch_identity(local_path, debrid_path, local_root, media_type, moun
     if media_type not in ('show', 'movie'):
         return False, f'unknown media type {media_type!r}'
     is_tv = media_type == 'show'
+    if is_tv and any(_same_release_key(part) in _unchecked_releases
+                     for p in (listed_debrid_path, debrid_path) for part in (p or '').split(os.sep)):
+        return False, 'its episode numbers could not be checked against Sonarr'
     try:
         from utils.arr_client import get_download_service
         client, svc = get_download_service(media_type)
@@ -5429,7 +5737,8 @@ class LibraryScanner:
         (no preference enforcement, debrid searches, or symlink creation).
         """
         start = time.monotonic()
-        deadline = start + 30
+        _load_sonarr_titles()
+        deadline = time.monotonic() + 30
 
         # Deferred mount discovery — status_server.setup() creates the scanner
         # before Zurg/rclone start, so the mount may not exist yet.
@@ -6621,6 +6930,12 @@ class LibraryScanner:
             return False
 
         from utils.library_prefs import replace_local_with_symlinks, clear_pending, get_all_pending
+
+        unchecked = _unchecked_shows(path_index)
+        if unchecked:
+            logger.info("[library] Not switching %d show(s) this scan — their episode "
+                        "numbers could not be checked against Sonarr", len(unchecked))
+            shows = [s for s in shows if _show_norm(s) not in unchecked]
 
         # Track titles processed this scan to avoid redundant operations
         enforced_this_scan = set()
@@ -8303,6 +8618,14 @@ class LibraryScanner:
 
             ep_str = (f"S{season:02d}E{episode:02d}"
                       if media_type in ('series', 'season') else None)
+            if ep_str:
+                # Already in the account, holding another episode under this
+                # number: adding it again brings nothing.
+                results = [r for r in results
+                           if not _is_set_aside(r.get('title'), season, episode)]
+                if not results:
+                    self._memo_wanted(self._wanted_no_results, key)
+                    continue
 
             # ---- TB leg first: cache probe + add ---------------------
             # TB gets first claim: ~93-97% of the live Wanted backlog is
@@ -10426,6 +10749,11 @@ class LibraryScanner:
                         logger.info("[library] Not linking %r this scan — Sonarr "
                                     "episode list unavailable", title)
                         continue
+                    sonarr_titles = _sonarr_titles(arr_info['client'], arr_info['id'])
+                    if sonarr_titles is None:
+                        logger.info("[library] Not linking %r this scan — its episode "
+                                    "titles are unavailable", title)
+                        continue
 
                 for sd in show.get('season_data', []):
                     snum = sd['number']
@@ -10466,6 +10794,15 @@ class LibraryScanner:
                         # whatever the pack calls it; a file with no place on
                         # Sonarr's episodes gets no link (_place_season_folder).
                         if retag(os.path.basename(raw_path), snum, enum) is None:
+                            continue
+
+                        # The scan may have had no titles to check the number by.
+                        if (arr_info and snum and not _match_season_dir(
+                                _release_folder_of(raw_path, _mount_target_pairs))
+                                and _wrong_title(raw_path, (snum, enum), sonarr_titles,
+                                                 arr_info.get('title') or title)):
+                            if os.path.exists(_mount_path_on_disk(raw_path)):
+                                _refused_files.add(raw_path)
                             continue
 
                         # Skip blocklisted items by release folder name.
@@ -11014,7 +11351,7 @@ class LibraryScanner:
                         title, year = _parse_folder_name(entry.name)
                         if not title:
                             continue
-                        title, year, episodes = _place_season_folder(
+                        title, year, episodes = _identify_release(
                             entry.name, title, year, _collect_episodes(entry.path))
                         is_show = len(episodes) > 0
 
@@ -11311,6 +11648,9 @@ class LibraryScanner:
                 return
 
             cache, path_index, local_path_index, alias_norms = result
+            unchecked = envelope.get('unchecked_releases')
+            if isinstance(unchecked, list):
+                _unchecked_releases.update(r for r in unchecked if isinstance(r, str))
             with self._lock:
                 self._cache = cache
                 # Mark the persisted view fresh so the first ``get_data()``
@@ -11350,6 +11690,17 @@ class LibraryScanner:
             an = {k: set(v) for k, v in self._alias_norms.items()}
         return pi, lpi, an
 
+    def cloud_copy_unchecked(self, title, season=None, episodes=None):
+        """Whether a cloud copy of the show's *episodes* (all when None) sits
+        in a release whose numbers couldn't be checked: the local file may
+        then be the only real copy."""
+        norm = _normalize_title(title)
+        with self._path_lock:
+            norms = {norm} | set(self._alias_norms.get(norm, ()))
+            index = {k: p for k, p in self._path_index.items()
+                     if _norm_accepted(k[0], norms) and (episodes is None or (k[1] == season and k[2] in episodes))}
+        return bool(_unchecked_shows(index))
+
     def _persist_cache(self, cache, path_index, local_path_index, alias_norms):
         """Atomic-write the library cache + indexes after a scan.
 
@@ -11379,6 +11730,7 @@ class LibraryScanner:
             envelope = _serialize_cache_state(
                 cache, path_index, local_path_index, alias_norms
             )
+            envelope['unchecked_releases'] = sorted(_unchecked_releases.copy())
             with atomic_write(self._library_cache_path) as fh:
                 _json.dump(envelope, fh)
         except (OSError, ValueError, TypeError) as e:
@@ -11532,7 +11884,7 @@ class LibraryScanner:
                 if not title:
                     continue
 
-                title, year, episodes = _place_season_folder(
+                title, year, episodes = _identify_release(
                     folder_name, title, year,
                     self._collect_episodes_from_webdav(contents, folder_name))
                 is_show = len(episodes) > 0
@@ -11679,7 +12031,7 @@ class LibraryScanner:
             season_match = _match_season_dir(season_dir)
             if not season_match:
                 if _same_show_subdir(season_dir, folder_name):
-                    same_show.append(files)
+                    same_show.append((season_dir, files))
                 elif _foreign_subdir(season_dir, files):
                     foreign = True
                 continue
@@ -11882,7 +12234,7 @@ class LibraryScanner:
             title, year = _parse_folder_name(folder_name)
             if not title:
                 continue
-            title, year, episodes = _place_season_folder(
+            title, year, episodes = _identify_release(
                 folder_name, title, year,
                 self._collect_episodes_from_webdav(contents, folder_name))
             is_show = len(episodes) > 0
@@ -12158,7 +12510,7 @@ class LibraryScanner:
                     title, year = _parse_folder_name(entry.name)
                     if not title:
                         continue
-                    eps = _collect_episodes(entry.path)
+                    eps = _by_own_numbers(_collect_episodes(entry.path))
                     if eps:
                         key, year = _show_group_key(
                             title, year, collision_bases, eps)
